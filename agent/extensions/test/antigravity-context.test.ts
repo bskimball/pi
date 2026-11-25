@@ -210,7 +210,7 @@ test("registered provider uses actual Pi projection for full instructions, tools
             constructor(host) { globalThis[Symbol.for("pi-agy-context-test")].defaultEfforts.push(host.config.defaultEffort); }
             catalog = {
               list: () => [{ id: "gemini-4-neon", name: "Neon" }, { id: "gpt-oss-120b-medium", name: "GPT-OSS" }, { id: "observed", name: "Observed" }],
-              effortsFor: () => ["medium"],
+              effortsFor: (id) => id === "gemini-4-neon" ? ["low", "medium", "high", "xhigh"] : id === "observed" ? ["low", "medium", "high", "xhigh", "max"] : ["medium"],
             };
             contextWindowFor(id) { return id === "observed" ? 1048576 : 0; }
             async warmup(options) { globalThis[Symbol.for("pi-agy-context-test")].discoverySignals.push(options?.signal); }
@@ -237,6 +237,9 @@ test("registered provider uses actual Pi projection for full instructions, tools
     assert.equal(provider.apiKey, "local-agy");
     assert.ok(discoverySignals[0] instanceof AbortSignal, "startup discovery is cancellable");
     assert.deepEqual(provider.models.map((model: { contextWindow: number }) => model.contextWindow), [256000, 131072, 1048576]);
+    assert.deepEqual(provider.models[0].thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null });
+    assert.deepEqual(provider.models[1].thinkingLevelMap, { off: null, minimal: null, low: null, medium: "medium", high: null, xhigh: null, max: null });
+    assert.deepEqual(provider.models[2].thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" });
     const tool = { name: "read", description: "Read exact evidence", parameters: { type: "object" as const } };
     const context = normalizeContext({ messages: [
       { role: "system", content: "BASE_ROLE", sections: { preamble: "BASE_ROLE", memory: "MEMORY", profile: "PROFILE", skills: "SKILLS", context: "AGENTS", mode: "WORKER_HANDOFF_SCHEMA" }, toolsAdded: [tool], timestamp: 0 },
@@ -259,7 +262,7 @@ test("registered provider uses actual Pi projection for full instructions, tools
     assert.match(captures[1].system!, /PAYLOAD_SYSTEM/);
     assert.match(captures[1].system!, /Conversation recovery/);
     assert.equal(captures[0].reasoningEffort, undefined, "omitted reasoning reaches the configured runtime default");
-    for (const [reasoning, expected] of [["off", undefined], ["minimal", "low"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "high"], ["max", "high"]]) {
+    for (const [reasoning, expected] of [["off", undefined], ["minimal", "low"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]]) {
       const stream = provider.streamSimple(model, context, { sessionId: "worker", reasoning });
       await stream.result();
       assert.equal(captures.at(-1)!.reasoningEffort, expected, `${reasoning} translation`);

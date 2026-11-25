@@ -1,6 +1,6 @@
 # Antigravity native ACP provider
 
-Registers `agy-acp` through the installed official `agy` CLI using the pinned `pi-agy-acp@0.2.0` runtime and Pi stream translator. Install dependencies with `npm ci --legacy-peer-deps --ignore-scripts` in this directory; Pi host packages are not installed as local peers. Sign in with `agy` if needed, then restart Pi and choose `agy-acp/gemini-4-neon`.
+Registers `agy-acp` through the installed official `agy` CLI using the pinned `pi-agy-acp@0.2.3` runtime and Pi stream translator. Install dependencies with `npm ci --legacy-peer-deps --ignore-scripts` in this directory; Pi host packages are not installed as local peers. Sign in with `agy` if needed, then restart Pi and choose `agy-acp/gemini-4-neon`.
 
 ## Instructions and modes
 
@@ -22,7 +22,7 @@ Task role tool lists also restrict context: fixed lists without MCP names or dis
 
 ## Reasoning effort
 
-Omitted reasoning (including Pi's `off` selection) falls back to `medium`, not the upstream runtime's `high` default. This is a fallback effort, not a promise of zero reasoning: the runtime selects the nearest effort the model offers, and fixed-effort model IDs retain their built-in level. Explicit `low`, `medium`, and `high` selections remain unchanged; the translator maps `minimal` to `low` and `xhigh`/`max` to `high`. Payload-hook effort overrides remain effective. The model picker still advertises only levels the CLI actually supports.
+Omitted reasoning (including Pi's `off` selection) falls back to `medium`, not the upstream runtime's `high` default. This is a fallback effort, not a promise of zero reasoning: the runtime selects the nearest effort the model offers, and fixed-effort model IDs retain their built-in level. Explicit `low`, `medium`, `high`, `xhigh`, and `max` selections remain unchanged; the translator maps `minimal` to `low`. Payload-hook effort overrides remain effective. The model picker still advertises only levels the CLI actually supports.
 
 ## Execution and authentication
 

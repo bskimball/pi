@@ -39,7 +39,9 @@ function modelConfigs(runtime: AntigravityRuntime): ProviderModelConfig[] {
       thinkingLevelMap: {
         off: null, minimal: null, low: efforts.includes("low") ? "low" : null,
         medium: efforts.includes("medium") ? "medium" : null,
-        high: efforts.includes("high") ? "high" : null, xhigh: null, max: null,
+        high: efforts.includes("high") ? "high" : null,
+        xhigh: efforts.includes("xhigh") ? "xhigh" : null,
+        max: efforts.includes("max") ? "max" : null,
       },
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       // ACP learns the actual window from inference; Pi needs a nonzero window before the first turn.
