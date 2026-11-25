@@ -7,7 +7,7 @@ fallbackModels:
   - xai/grok-4.7
   - muse-code/muse-spark-1.3-contributor
   - 'cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731'
-thinking: low
+thinking: medium
 tools: read, ffgrep, fffind, ls, bash, edit, write, task, lsp
 inheritSkills: true
 maxTurns: 80
