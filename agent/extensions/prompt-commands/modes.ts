@@ -7,7 +7,7 @@ import { pickFusionModel } from "./model-picker.ts";
 import { registerPresentationSwitch } from "./presentation-switch.ts";
 import { AA_STALE_MS, readAaCatalog, syncAaCatalog } from "./hydra/aa-sync.ts";
 import { inferModelFamily, QUOTA_STALE_MS, quotaMultiplierForModel, quotaRemainingForModel, readOpenCircuits, readQuotaSnapshot, recordQuotaHeaders, syncQuotaSnapshot } from "./hydra/quota-sync.ts";
-import { EXCLUDED_HYDRA_PROVIDERS, HYDRA_SCOPE_PROVIDERS, HYDRA_TIERS, isHydraTier, isReliableHydraSignal, rankModelsForHydra, selectThinkingForModel, subagentHydraProfile, type ActiveHydraTier, type HydraScope, type HydraTier, type HydraTurnSignalInput } from "./hydra/scorer.ts";
+import { hydraRoutable, HYDRA_SCOPE_PROVIDERS, HYDRA_TIERS, isHydraTier, isReliableHydraSignal, rankModelsForHydra, selectThinkingForModel, subagentHydraProfile, type ActiveHydraTier, type HydraScope, type HydraTier, type HydraTurnSignalInput } from "./hydra/scorer.ts";
 import { readUsageCounts, recordHydraUsage } from "./hydra/usage.ts";
 
 const labels: Record<Mode, string> = { pi: "Pi", apex: "Apex", "apex-orchestrate": "Apex Orchestrate", fusion: "Fusion", utopia: "Utopia", work: "Work" };
@@ -352,7 +352,7 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
         // A missing catalog match is not itself evidence that an available model is unhealthy.
         const scope = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
         const allowed = (ctx.modelRegistry?.getAvailable?.() ?? []).filter(m =>
-          !EXCLUDED_HYDRA_PROVIDERS.has(m.provider.toLowerCase()) && (!scope || scope.has(m.provider)));
+          hydraRoutable(m.provider) && (!scope || scope.has(m.provider)));
         const scopedKeys = new Set((ctx.scopedModels ?? []).map(({ model }: any) => `${model.provider}/${model.id}`));
         const scoped = allowed.filter(m => scopedKeys.has(`${m.provider}/${m.id}`));
         const pool = scoped.length ? scoped : allowed;
@@ -1204,6 +1204,10 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
     if (state.mode === "apex") nativeGuidance = regular;
     else if (state.mode === "apex-orchestrate") nativeGuidance = orchestrate;
     else if (state.mode === "fusion") nativeGuidance = fusionPreface + fusion;
+    if (ctx?.model?.provider === "agy-acp") {
+      const acpCard = state.mode === "work" ? work : state.mode === "utopia" ? utopia || regular : state.mode === "pi" ? piBlock : nativeGuidance;
+      pi.events.emit("pi:antigravity:mode", { mode: state.mode, instructions: acpCard });
+    }
     pi.events.emit("pi:modes:guidance", { mode: state.mode, instructions: nativeGuidance });
     if (state.mode === "apex") options.appendSystemPrompt = joinPromptAppends(options.appendSystemPrompt, regular);
     else if (state.mode === "utopia") options.appendSystemPrompt = joinPromptAppends(options.appendSystemPrompt, utopia || regular);

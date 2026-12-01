@@ -4,8 +4,8 @@
 Usage:
   python generate_image.py "prompt text" [--out PATH] [--size WxH] [--n N] [--model MODEL]
 
-Tries models in order: gpt-image-2, grok-imagine-image, gpt-image-1.5
-(or a single --model if given). Saves PNG(s) and prints saved paths.
+Tries the models in FALLBACK_CHAIN (or a single --model if given).
+Saves PNG(s) and prints saved paths.
 """
 
 import argparse
@@ -20,7 +20,7 @@ from pathlib import Path
 
 BASE_URL = "http://localhost:8317/v1/images/generations"
 API_KEY_ENV = "PI_LOCAL_PROXY_API_KEY"
-FALLBACK_CHAIN = ["grok-imagine-image", "gpt-image-2", "gpt-image-1.5"]
+FALLBACK_CHAIN = ["gpt-image-2.6-flare", "gpt-image-2", "grok-imagine-image", "gpt-image-1.5"]
 RETRIES_PER_MODEL = 2
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 

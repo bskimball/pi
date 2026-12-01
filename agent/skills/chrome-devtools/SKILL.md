@@ -1,6 +1,6 @@
 ---
 name: chrome-devtools
-description: Uses Chrome DevTools via MCP for debugging and troubleshooting the dedicated debug Chrome. Use for network requests, console messages, performance traces, Lighthouse, and heap snapshots, or as a fallback when agent-browser cannot act. Not for Apex extension-shared or preview tabs; use the host browser_* tools from `browser_tabs` for those. This skill does not apply to `--slim` mode (MCP configuration).
+description: Chrome DevTools MCP for debugging the dedicated debug Chrome (network, console, traces, Lighthouse, heap snapshots, or fallback when agent-browser cannot act). Not for Apex shared/preview tabs (use browser_*) or `--slim` mode.
 ---
 
 ## Core Concepts

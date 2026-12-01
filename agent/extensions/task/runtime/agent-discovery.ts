@@ -90,6 +90,13 @@ export function modelAttempts(
   );
 }
 
+export function workerModelChain(attempts: Array<string | undefined>, pinned?: string) {
+  const callable = attempts.filter(model => !model?.startsWith("agy-acp/"));
+  const unavailable = pinned?.startsWith("agy-acp/") || (attempts.length && !callable.length);
+  return { attempts: callable, error: unavailable ? "Antigravity ACP is a direct chat session, not a Pi worker backend. Configure a worker model or select a different sidekick with /mode configure." : undefined,
+    notice: attempts[0]?.startsWith("agy-acp/") && callable[0] ? `Antigravity ACP is interactive only; using the configured worker fallback ${callable[0]}.` : undefined };
+}
+
 export interface HydraSubagentResolution {
   attempts: Array<string | undefined>;
   thinking: string | undefined;

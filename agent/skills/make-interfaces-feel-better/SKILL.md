@@ -1,7 +1,7 @@
 ---
 name: make-interfaces-feel-better
 description: >-
-  Emil Kowalski design engineering principles (emil-design-eng) for UI polish, component craft, animations, and invisible details that make software feel right. Use whenever building or reviewing UI components, frontend code, animations, CSS transitions, springs, keyframes, clip-path, gestures/drag, popovers, tooltips, drawers, toasts, modals, hover/active states, shadows, borders, typography, or icons. Supports quick and full review modes. Triggers on UI, animation, animations, design engineering, emil-design-eng, UI polish, design details, "make it feel better", "feels off", easing, cubic-bezier, spring animation, clip-path, stagger animations, border radius, optical alignment, font smoothing, tabular numbers, image outlines, box shadows, icons, motion restraint.
+  Emil Kowalski design engineering principles for UI polish, animations, transitions, surfaces, typography, and icons. Use when building or reviewing interactive UI components and motion.
 ---
 
 # Details that make interfaces feel better

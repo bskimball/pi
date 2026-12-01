@@ -218,13 +218,16 @@ export const EXCLUDED_HYDRA_PROVIDERS = new Set([
   "opencode",
 ]);
 
+// Direct ACP sessions stay in /model but are not inference backends for automatic routing.
+export const hydraRoutable = (provider: string) => provider.toLowerCase() !== "agy-acp" && !EXCLUDED_HYDRA_PROVIDERS.has(provider.toLowerCase());
+
 /**
  * Provider preference tie-breaker when identical underlying models are exposed
  * by multiple providers (e.g. direct/bridge vs local-proxy fallback).
  */
 function providerQualityBonus(provider: string): number {
   const p = provider.toLowerCase();
-  if (p === "claude-bridge" || p === "openai" || p === "antigravity" || p === "agy-acp" || p === "xai" || p === "muse-code") {
+  if (p === "claude-bridge" || p === "openai" || p === "antigravity" || p === "xai" || p === "muse-code") {
     return 0.015;
   }
   if (p === "local-proxy") return 0.01;
@@ -484,7 +487,7 @@ export function rankModelsForHydra(options: RankModelsOptions): RankedModelCandi
   const signal = isReliableHydraSignal(options.signal) ? options.signal : undefined;
 
   // Filter out API-priced/excluded providers first, then prefer user's scoped models when non-empty.
-  const allowedModels = models.filter((m) => !EXCLUDED_HYDRA_PROVIDERS.has(m.provider.toLowerCase()));
+  const allowedModels = models.filter((m) => hydraRoutable(m.provider));
   const pool =
     scopedKeys && scopedKeys.size > 0
       ? allowedModels.filter((m) => scopedKeys.has(`${m.provider}/${m.id}`))

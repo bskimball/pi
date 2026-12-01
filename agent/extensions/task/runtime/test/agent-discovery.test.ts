@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   modelAttempts,
+  workerModelChain,
   parseAgentFile,
   orchestrateAgentList,
   orchestrateAgentParamDescription,
@@ -37,6 +38,14 @@ describe("apexBrowser opt-in", () => {
 });
 
 describe("modelAttempts", () => {
+  it("does not launch interactive ACP as a worker or silently substitute for a pinned model", () => {
+    const chain = ["agy-acp/gemini-4-neon", "openai/worker"];
+    assert.deepEqual(workerModelChain(chain).attempts, ["openai/worker"]);
+    assert.match(workerModelChain(chain).notice!, /configured worker fallback openai\/worker/);
+    assert.match(workerModelChain(chain, chain[0]).error!, /not a Pi worker backend/);
+    assert.match(workerModelChain(chain.slice(0, 1)).error!, /not a Pi worker backend/);
+    assert.deepEqual(workerModelChain([undefined, "other/model"]).attempts, [undefined, "other/model"]);
+  });
   const oracle = def({
     name: "oracle",
     model: "local-proxy/gpt-5.6-sol",

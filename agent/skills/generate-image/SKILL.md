@@ -1,6 +1,6 @@
 ---
 name: generate-image
-description: Generates image files from text prompts via the local proxy image API (gpt-image-2, with automatic fallback to grok-imagine-image and gpt-image-1.5). Use when asked to create, generate, or draw an image, illustration, icon, logo, texture, concept art, or other visual asset file from a description — not for editing existing app UI code.
+description: Generate image files (illustrations, icons, logos, textures, concept art) from text prompts via the local proxy image API. Not for editing existing app UI code.
 ---
 
 # Generate Image
@@ -17,7 +17,7 @@ python "{skill_dir}/generate_image.py" "PROMPT" --out path/to/image.png [--size 
 
 - `--out`: output PNG path (default `image.png`). For `--n > 1`, files get `_2`, `_3` suffixes.
 - `--size`: `1024x1024` (default per model), `1536x1024` (landscape), `1024x1536` (portrait).
-- `--model`: pin one model, disables fallback. Otherwise chain is `gpt-image-2` → `grok-imagine-image` → `gpt-image-1.5` (2 attempts each).
+- `--model`: pin one model and disable fallback. Otherwise the script starts with `gpt-image-2.6-flare` and tries its `FALLBACK_CHAIN` in order (2 attempts per model).
 
 Validates each result before and after writing (nonzero bytes, PNG signature, IHDR dimensions), then prints bounded metadata. The exact `model: <used model>` and `saved: <path>` lines remain present on success, followed by `png: <width>x<height>, <bytes> bytes`; exit code 1 if all models fail.
 

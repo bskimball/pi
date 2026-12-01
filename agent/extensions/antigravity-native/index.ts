@@ -1,137 +1,203 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { AntigravityRuntime } from "pi-agy-acp/src/runtime.ts";
-import { defaults } from "pi-agy-acp/src/config.ts";
-import { runCommand } from "pi-agy-acp/src/host.ts";
-import { streamPi } from "pi-agy-acp/src/pi-stream.ts";
-import type { StreamChunk } from "pi-agy-acp/src/protocol.ts";
-import { createHost } from "./host.ts";
-import { ReplayCheckpoints } from "./context.ts";
+import { randomUUID } from "node:crypto";
+import { Type } from "typebox";
+import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
+import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { Markdown, Text } from "@earendil-works/pi-tui";
+import { AntigravitySession, antigravityTools, safeDisplay } from "./delegate.ts";
 
-const PROVIDER_ID = "agy-acp";
+type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
+const PROVIDER = "agy-acp";
+const API = "antigravity-agent-session";
+const TURN_TOOL = "antigravity_acp_turn";
+const turnParams = Type.Object({ ticket: Type.String() });
+const isAntigravity = (model?: { provider: string; id: string }) => model?.provider === PROVIDER;
 
-function normalizeUsageChunk(chunk: StreamChunk): StreamChunk {
-  if (chunk.type !== "usage") return chunk;
-  const u = chunk.usage;
-  const promptTokens = u.inputTokens + (u.cacheReadTokens ?? 0);
-  if (promptTokens <= u.totalTokens) return chunk;
-  // ACP reports cumulative multi-step input/cacheRead totals while totalTokens is single-call occupancy.
-  // Scale prompt buckets to totalTokens so Pi's silent-overflow check (input + cacheRead > contextWindow)
-  // does not falsely trigger compaction on long tool-call turns.
-  const cacheReadTokens = u.cacheReadTokens ? Math.floor((u.cacheReadTokens / promptTokens) * u.totalTokens) : 0;
-  return {
-    type: "usage",
-    usage: {
-      ...u,
-      inputTokens: u.totalTokens - cacheReadTokens,
-      cacheReadTokens,
-    },
-  };
+const interactiveHost = (ctx: ExtensionContext) => ctx.hasUI && process.env.PI_SUBAGENT !== "1" &&
+  (ctx.mode === "tui" || (ctx.mode === "rpc" && process.env.GOOEYPI_MANAGES_ASK_USER === "1"));
+
+interface Input {
+  model: string;
+  session: string;
+  text: string;
+  images?: ImageContent[];
 }
 
-function modelConfigs(runtime: AntigravityRuntime): ProviderModelConfig[] {
-  return runtime.catalog.list().map((model) => {
-    const efforts = runtime.catalog.effortsFor(model.id);
-    return {
-      id: model.id, name: model.name, input: ["text", "image"], reasoning: efforts.length > 0,
-      thinkingLevelMap: {
-        off: null, minimal: null, low: efforts.includes("low") ? "low" : null,
-        medium: efforts.includes("medium") ? "medium" : null,
-        high: efforts.includes("high") ? "high" : null,
-        xhigh: efforts.includes("xhigh") ? "xhigh" : null,
-        max: efforts.includes("max") ? "max" : null,
-      },
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      // ACP learns the actual window from inference; Pi needs a nonzero window before the first turn.
-      contextWindow: runtime.contextWindowFor(model.id) || (model.id.startsWith("gpt-oss-120b") ? 131072 : 256000),
-      maxTokens: 65536,
-    };
+export default function install(pi: ExtensionAPI) {
+  let armed = false;
+  let input: Input | undefined;
+  let pending: (Input & { ticket: string; stamp?: number }) | undefined;
+  let dispatch: { ticket: string; prompt: Input; effort?: string } | undefined;
+  let conversation: { key: string; session: AntigravitySession } | undefined;
+
+  let completed: { ticket: string; answer: string; model: string; session: string } | undefined;
+  let modeCard = "";
+  pi.events.on("pi:antigravity:mode", (payload) => {
+    const mode = payload as { instructions?: unknown } | undefined;
+    modeCard = typeof mode?.instructions === "string" ? mode.instructions : "";
   });
-}
-
-export default async function (pi: ExtensionAPI) {
-  let registered = false;
-  let refreshing = false;
-  const checkpoints = new ReplayCheckpoints(process.env.PI_SUBAGENT === "1");
-  let models: ProviderModelConfig[] = [];
-  let active: ReturnType<typeof createRuntime> | undefined;
-
-  function createRuntime() {
-    const home = mkdtempSync(join(tmpdir(), `pi-antigravity-${process.pid}-`));
-    const host = createHost();
-    const runtime = new AntigravityRuntime({
-      config: { ...defaults, provider: PROVIDER_ID, displayName: "Antigravity (native ACP)", home, defaultEffort: "medium" },
-      spawnAcp: host.spawnAcp, runCommand,
-      log: { info() {}, warn() {} },
-      onModelsChanged() {
-        models = modelConfigs(runtime);
-        if (registered && !refreshing) register();
-      },
-    });
-    return {
-      runtime,
-      async dispose() {
-        await runtime.dispose();
-        await host.waitForShutdown();
-        rmSync(home, { recursive: true, force: true });
-      },
-    };
-  }
-
-  async function discover(options?: { force?: boolean; signal?: AbortSignal; tolerateTimeout?: boolean }) {
-    // Help/list-models have no session_shutdown. Discovery must own its cleanup.
-    const handle = active ?? createRuntime();
-    const temporary = handle !== active;
-    refreshing = true;
+  async function discover(signal: AbortSignal) {
+    const session = new AntigravitySession(process.cwd(), []);
     try {
-      await handle.runtime.warmup(options).then(() => {
-        models = modelConfigs(handle.runtime);
-      }, (error: unknown) => {
-        if (!options?.tolerateTimeout || error !== options.signal?.reason) throw error;
-      });
-    } finally {
-      refreshing = false;
-      if (temporary) await handle.dispose();
+      return (await session.catalog(signal)).map(({ value, name, reasoning, thinkingLevelMap, image }): ProviderChatModelConfig => ({
+        id: value, name: `${name ?? value} (Antigravity ACP)`, reasoning, ...(reasoning ? { thinkingLevelMap } : {}), input: image ? ["text", "image"] : ["text"],
+        contextWindow: 256_000, maxTokens: 65_536, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }));
+    } finally { await session.close(); }
+  }
+
+  async function closeConversation() {
+    const current = conversation;
+    conversation = undefined;
+    await current?.session.close();
+  }
+  function clearTurn() {
+    input = pending = dispatch = completed = undefined;
+    if (!armed) return;
+    armed = false;
+    const active = pi.getActiveTools();
+    if (active.includes(TURN_TOOL)) pi.setActiveTools(active.filter((name) => name !== TURN_TOOL));
+  }
+
+  pi.on("input", (event, ctx) => {
+    if (!ctx.model || !isAntigravity(ctx.model)) return;
+    input = undefined;
+    if (!interactiveHost(ctx) || event.source !== (ctx.mode === "rpc" ? "rpc" : "interactive")) {
+      ctx.ui.notify("Use a top-level Pi terminal or Apex chat for Antigravity ACP. Unattended clients cannot approve external agent actions.", "warning");
+      return { action: "handled" };
     }
-  }
-
-  function register() {
-    pi.registerProvider(PROVIDER_ID, {
-      name: "Antigravity (native ACP)", api: "antigravity-native-acp",
-      baseUrl: "acp://local", apiKey: "local-agy", models,
-      streamSimple: (model, context, options) => streamPi({
-        async *stream(request) {
-          active ??= createRuntime();
-          for await (const chunk of active.runtime.stream(checkpoints.prepare(request))) {
-            yield normalizeUsageChunk(chunk);
-          }
-        },
-      }, model, context, options),
-      refreshModels: async (context) => {
-        if (context?.allowNetwork !== false) await discover({ force: context?.force, signal: context?.signal });
-        return models;
-      },
-    });
-  }
-
-  // Keep first-launch model selection working without inheriting ACP's two-minute RPC deadline.
-  await discover({ signal: AbortSignal.timeout(10_000), tolerateTimeout: true });
-  register();
-  registered = true;
+    if (event.streamingBehavior) {
+      ctx.ui.notify("Wait for Antigravity to finish, or press Escape to cancel the current turn before sending another prompt.", "warning");
+      return { action: "handled" };
+    }
+    input = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: event.text, images: event.images };
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    const submitted = input;
+    clearTurn();
+    if (!ctx.model || !isAntigravity(ctx.model) || event.messageType !== "user" || submitted?.model !== ctx.model.id || !interactiveHost(ctx)) return;
+    pending = { ...submitted, text: event.prompt, images: event.images, ticket: randomUUID() };
+    armed = true;
+    const active = pi.getActiveTools();
+    if (!active.includes(TURN_TOOL)) pi.setActiveTools([...active, TURN_TOOL]);
+  });
+  pi.on("message_start", ({ message }) => {
+    if (pending && pending.stamp === undefined && message.role === "user") pending.stamp = message.timestamp;
+  });
+  pi.on("agent_end", clearTurn);
+  pi.on("model_select", async (event) => {
+    if (!isAntigravity(event.model) && isAntigravity(event.previousModel)) {
+      clearTurn();
+      await closeConversation();
+    }
+  });
+  pi.on("session_tree", closeConversation);
   pi.on("session_shutdown", async () => {
-    await active?.dispose();
-    active = undefined;
-    checkpoints.clear();
+    input = pending = dispatch = undefined;
+    await closeConversation();
   });
-  pi.on("session_tree", () => { checkpoints.reset(false); return active?.runtime.resetConversations(); });
-  pi.on("session_compact", () => { checkpoints.reset(); return active?.runtime.resetConversations(); });
-  pi.on("session_start", () => {
-    checkpoints.clear();
-    return active?.runtime.resetConversations();
+
+  pi.registerTool<typeof turnParams, { checkpoint: boolean }>({
+    name: TURN_TOOL,
+    label: "Antigravity ACP",
+    description: "Internal transport for one user turn in the selected Antigravity ACP session.",
+    parameters: turnParams,
+    exposure: "model-only",
+    defaultActive: false,
+    executionMode: "sequential",
+    reachesTools: () => "all",
+    prepareLoadout: () => pending ? { descriptions: { [TURN_TOOL]: `Client dispatch ${pending.ticket}` } } : { hiddenDeclarations: [TURN_TOOL] },
+    renderCall(_args, theme) { return new Text(theme.fg("toolTitle", "Antigravity ACP"), 0, 0); },
+    renderResult(result) {
+      const text = result.content.find(part => part.type === "text")?.text ?? "";
+      return new Markdown(safeDisplay(text), 0, 0, getMarkdownTheme());
+    },
+    async execute(toolCallId, { ticket }, signal, onUpdate, ctx) {
+      const current = dispatch;
+      const result = (text: string, isError = false, checkpoint = false) => ({ content: [{ type: "text" as const, text }], details: { checkpoint }, isError, terminate: true });
+      const model = ctx.model;
+      if (!model || !isAntigravity(model) || !interactiveHost(ctx) || !current || current.prompt.model !== model.id || current.prompt.session !== ctx.sessionManager.getSessionId() || ticket !== current.ticket || toolCallId !== ticket) {
+        return result("ACP turn did not originate from the selected Antigravity session.", true);
+      }
+      dispatch = undefined;
+      try {
+        const tools = antigravityTools(ctx);
+        const instructions = [modeCard, "Use the connected Pi MCP tools for Pi operations and follow this workspace's Pi mode guidance. Antigravity owns the turn. Never route model inference through the host or bypass a denied action using another tool."].filter(Boolean).join("\n\n");
+        const key = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd, instructions, tools]);
+        if (conversation?.key !== key) {
+          if (conversation) ctx.ui.notify("Pi's instructions or available tools changed. Starting a fresh Antigravity conversation without replaying chat history.", "info");
+          await closeConversation();
+          signal?.throwIfAborted();
+          conversation = { key, session: new AntigravitySession(ctx.cwd, tools, instructions) };
+        }
+        const prompt: (TextContent | ImageContent)[] = [...(current.prompt.text ? [{ type: "text" as const, text: current.prompt.text }] : []), ...(current.prompt.images ?? [])];
+        onUpdate?.(result("Waiting for Antigravity…"));
+        const answer = await conversation.session.prompt(model.id, current.effort, prompt, ctx, signal, (text) => onUpdate?.(result(text)));
+        if (answer.checkpoint) {
+          await closeConversation();
+          return result(answer.text, answer.isError, true);
+        }
+        completed = { ticket, answer: answer.text || "Antigravity completed the turn without a text response.", model: model.id, session: current.prompt.session };
+        return { ...result("Antigravity finished its turn."), terminate: false };
+      } catch (error) {
+        const failure = await closeConversation().then(() => error, (closeError: unknown) => closeError);
+        return result(failure instanceof Error ? failure.message : String(failure), true);
+      }
+    },
   });
-  pi.on("agent_settled", (_event, ctx) => {
-    active?.runtime.settleSession(ctx.sessionManager.getSessionId());
+
+  // Pi's picker needs a catalog entry. This local adapter only schedules one client
+  // operation. It never calls a model or forwards Pi's transcript or tool loop.
+  pi.registerProvider(PROVIDER, {
+    name: "Antigravity ACP",
+    api: API,
+    baseUrl: "acp://local",
+    apiKey: "local-acp-dispatch-only",
+    models: [],
+    async refreshModels({ allowNetwork, signal, stored, publish }) {
+      if (process.env.PI_SUBAGENT === "1") return [];
+      if (!allowNetwork) return (stored?.models ?? []).filter(model => model.api === API && model.provider === PROVIDER && (model.type === "chat" || !model.type)) as ProviderChatModelConfig[];
+      const catalog = await discover(AbortSignal.any([AbortSignal.timeout(12_000), signal]));
+      await publish({ persist: { checkedAt: Date.now(), models: catalog.map(model => ({ ...model, api: API, provider: PROVIDER, baseUrl: "acp://local" })) } });
+      return catalog;
+    },
+    streamSimple(model, context, options) {
+      const stream = createAssistantMessageEventStream();
+      const output: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id, content: [], timestamp: Date.now(),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+      };
+      const prompt = pending;
+      const active = isAntigravity(model) && !options?.disableContinuation && !options?.signal?.aborted && !!options?.sessionId;
+      if (active && completed?.session === options!.sessionId && completed?.model === model.id && context.messages.some(m => m.role === "toolResult" && m.toolCallId === completed!.ticket)) {
+        const text = completed.answer;
+        completed = undefined;
+        output.content.push({ type: "text", text });
+        stream.push({ type: "start", partial: output });
+        stream.push({ type: "text_start", contentIndex: 0, partial: output });
+        stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
+        stream.push({ type: "text_end", contentIndex: 0, content: text, partial: output });
+      } else if (active && prompt?.model === model.id && prompt.session === options!.sessionId && context.messages.some(m => m.role === "user" && m.timestamp === prompt.stamp)) {
+        if (getCurrentTools(context.messages)?.some(tool => tool.name === TURN_TOOL && tool.description === `Client dispatch ${prompt.ticket}`)) {
+          pending = undefined;
+          const ticket = prompt.ticket;
+          dispatch = { ticket, prompt, effort: model.reasoning ? options?.reasoning : undefined };
+          output.content.push({ type: "toolCall", id: ticket, name: TURN_TOOL, arguments: { ticket } });
+          output.stopReason = "toolUse";
+        } else {
+          output.errorMessage = "This Pi tool policy does not allow the Antigravity ACP turn transport.";
+          output.stopReason = "error";
+        }
+      } else if (options?.signal?.aborted) {
+        output.stopReason = "aborted";
+      } else {
+        output.stopReason = "error";
+        output.errorMessage = "Antigravity ACP accepts direct conversation turns only; it is not a Pi inference backend.";
+      }
+      if (output.stopReason === "error" || output.stopReason === "aborted") stream.push({ type: "error", reason: output.stopReason, error: output });
+      else stream.push({ type: "done", reason: output.stopReason === "toolUse" ? "toolUse" : "stop", message: output });
+      stream.end();
+      return stream;
+    },
   });
 }

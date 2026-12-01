@@ -981,6 +981,7 @@ test("Hydra retains missing live speed measurements and qualifies Grok for resea
       { provider: "xai", id: "grok-4.7", reasoning: true },
       { provider: "claude-bridge", id: "claude-opus-5-5", reasoning: true },
       { provider: "antigravity", id: "gemini-4-argon", reasoning: true },
+      { provider: "agy-acp", id: "gemini-4-neon", reasoning: true },
     ];
     const rank = (domain: "research" | "coding" | "design") => rankModelsForHydra({ models, catalog: SEED_AA_MODELS,
       quota: { schema: 1, source: "none", updatedAt: 0, providers: {} }, openCircuits: new Set(), tier: "standard",
@@ -988,6 +989,7 @@ test("Hydra retains missing live speed measurements and qualifies Grok for resea
     });
     assert.equal(rank("research").find(m => m.key === "xai/grok-4.7")?.meetsQuality, true);
     assert.equal(rank("research")[0]?.key, "xai/grok-4.7");
+    assert.equal(rank("research").some(m => m.model.provider === "agy-acp"), false);
     assert.equal(rank("coding").find(m => m.key === "xai/grok-4.7")?.meetsQuality, false);
     assert.equal(rank("design").find(m => m.key === "xai/grok-4.7")?.meetsQuality, false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1356,6 +1358,7 @@ test("Hydra stats scorer ranks AA models, respects quota/circuit health, and swi
       },
     };
     promptCommands(pi);
+    assert.equal(registeredProviders.has("agy-acp"), false, "manual ACP picker entries must not be suppressed by Hydra");
     for (const excluded of ["anthropic", "google", "google-gemini-cli", "github-copilot", "opencode"]) {
       assert.deepEqual(registeredProviders.get(excluded), { models: [] }, `suppresses built-in models for excluded provider ${excluded}`);
     }

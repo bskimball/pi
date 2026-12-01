@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { DefaultResourceLoader, initTheme, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { ReplayCheckpoints, pruneStaleCheckpoints } from "../antigravity-native/context.ts";
 import type { GenerateOptions, RequestMessage } from "../antigravity-native/node_modules/pi-agy-acp/src/protocol.ts";
 
@@ -191,106 +191,36 @@ test("pruneStaleCheckpoints removes only expired checkpoint directories", () => 
   }
 });
 
-test("registered provider uses actual Pi projection for full instructions, tools, updates and payload hooks", async () => {
-  const bundleDir = mkdtempSync(join(tmpdir(), "pi-agy-provider-test-"));
-  const captureKey = Symbol.for("pi-agy-context-test");
-  const captures: GenerateOptions[] = [];
-  const defaultEfforts: string[] = [];
-  const discoverySignals: AbortSignal[] = [];
-  (globalThis as any)[captureKey] = { captures, defaultEfforts, discoverySignals };
-  const handlers = new Map<string, Function>();
+test("ACP turn transport is not a general delegation tool and cannot run with a fabricated ticket", async () => {
+  const original = process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT; // Loading the extension is offline even for the interactive lead.
   try {
-    const outfile = join(bundleDir, "provider.mjs");
-    await build({ entryPoints: ["agent/extensions/antigravity-native/index.ts"], outfile, bundle: true, platform: "node", format: "esm", plugins: [{
-      name: "offline-runtime", setup(builder) {
-        builder.onResolve({ filter: /^@earendil-works\// }, args => ({ path: import.meta.resolve(args.path), external: true }));
-        builder.onResolve({ filter: /^pi-agy-acp\/src\/(runtime|host)\.ts$/ }, args => ({ path: args.path, namespace: "offline" }));
-        builder.onLoad({ filter: /.*/, namespace: "offline" }, args => ({ contents:
-          args.path.endsWith("runtime.ts") ? `export class AntigravityRuntime {
-            constructor(host) { globalThis[Symbol.for("pi-agy-context-test")].defaultEfforts.push(host.config.defaultEffort); }
-            catalog = {
-              list: () => [{ id: "gemini-4-neon", name: "Neon" }, { id: "gpt-oss-120b-medium", name: "GPT-OSS" }, { id: "observed", name: "Observed" }],
-              effortsFor: (id) => id === "gemini-4-neon" ? ["low", "medium", "high", "xhigh"] : id === "observed" ? ["low", "medium", "high", "xhigh", "max"] : ["medium"],
-            };
-            contextWindowFor(id) { return id === "observed" ? 1048576 : 0; }
-            async warmup(options) { globalThis[Symbol.for("pi-agy-context-test")].discoverySignals.push(options?.signal); }
-            async dispose() { if (globalThis[Symbol.for("pi-agy-context-test")].failDisposal) throw Error("unverified shutdown"); }
-            resetConversations() {} settleSession() {}
-            async *stream(request) {
-              globalThis[Symbol.for("pi-agy-context-test")].captures.push(request);
-              if (globalThis[Symbol.for("pi-agy-context-test")].emitUsage) {
-                yield { type: "usage", usage: globalThis[Symbol.for("pi-agy-context-test")].emitUsage };
-              }
-              yield { type: "finish", reason: { kind: "stop" } };
-            }
-          }` : "export function runCommand() { throw Error('Unexpected CLI invocation'); }",
-        }));
-      },
-    }] });
-    let provider: any;
-    const { default: install } = await import(pathToFileURL(outfile).href);
-    const api = { registerProvider(name: string, config: unknown) {
-      assert.equal(name, "agy-acp", "native ACP must not replace the direct Antigravity provider");
-      provider = config;
-    }, on(name: string, handler: Function) { handlers.set(name, handler); } };
-    await install(api);
-    assert.equal(provider.apiKey, "local-agy");
-    assert.ok(discoverySignals[0] instanceof AbortSignal, "startup discovery is cancellable");
-    assert.deepEqual(provider.models.map((model: { contextWindow: number }) => model.contextWindow), [256000, 131072, 1048576]);
-    assert.deepEqual(provider.models[0].thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null });
-    assert.deepEqual(provider.models[1].thinkingLevelMap, { off: null, minimal: null, low: null, medium: "medium", high: null, xhigh: null, max: null });
-    assert.deepEqual(provider.models[2].thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" });
-    const tool = { name: "read", description: "Read exact evidence", parameters: { type: "object" as const } };
-    const context = normalizeContext({ messages: [
-      { role: "system", content: "BASE_ROLE", sections: { preamble: "BASE_ROLE", memory: "MEMORY", profile: "PROFILE", skills: "SKILLS", context: "AGENTS", mode: "WORKER_HANDOFF_SCHEMA" }, toolsAdded: [tool], timestamp: 0 },
-      { role: "user", content: "WORK_ORDER", timestamp: 1 },
-      { role: "system", content: "", sections: { mode: "UPDATED_MODE" }, timestamp: 2 },
-    ] });
-    const model = { id: "test", api: "antigravity-native-acp", provider: "agy-acp", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-    for (const onPayload of [undefined, (request: GenerateOptions) => ({ ...request, system: "PAYLOAD_SYSTEM" })]) {
-      const stream = provider.streamSimple(model, context, { sessionId: "worker", onPayload });
-      for await (const _event of stream) { /* Drain the actual translator. */ }
-      const result = await stream.result();
-      assert.notEqual(result.stopReason, "error", result.errorMessage);
+    const loader = new DefaultResourceLoader({
+      cwd: process.cwd(), agentDir: resolve("agent"), settingsManager: SettingsManager.inMemory(),
+      noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
+      additionalExtensionPaths: [resolve("agent/extensions/antigravity-native/index.ts")],
+    });
+    await loader.reload();
+    const loaded = loader.getExtensions();
+    assert.deepEqual(loaded.errors, []);
+    const extension = loaded.extensions.find(item => item.resolvedPath.endsWith(join("antigravity-native", "index.ts")));
+    assert.deepEqual([...extension!.tools.keys()], ["antigravity_acp_turn"]);
+    const tool = extension!.tools.get("antigravity_acp_turn")!.definition;
+    assert.equal(tool.exposure, "model-only");
+    assert.equal(tool.defaultActive, false);
+    initTheme("dark", false);
+    const renderer = tool.renderResult!;
+    for (const [text, checkpoint, isError] of [["Model selection refused", false, true], ["Worker checkpoint reached", true, false]] as const) {
+      const row = renderer({ content: [{ type: "text", text }], details: { checkpoint } }, { expanded: false, isPartial: false }, {} as never, { isError } as never);
+      assert.ok(row.render(120).join(" ").includes(text));
     }
-    assert.equal(captures.length, 2);
-    const result = captures[0];
-    const text = JSON.stringify(result.messages);
-    for (const marker of ["BASE_ROLE", "MEMORY", "PROFILE", "SKILLS", "AGENTS", "WORKER_HANDOFF_SCHEMA", "UPDATED_MODE", "WORK_ORDER"]) assert.ok(text.includes(marker), marker);
-    assert.deepEqual(result.tools, [tool]);
-    assert.deepEqual(result.messages.map(message => message.role), ["system", "user", "system"]);
-    assert.match(captures[1].system!, /PAYLOAD_SYSTEM/);
-    assert.match(captures[1].system!, /Conversation recovery/);
-    assert.equal(captures[0].reasoningEffort, undefined, "omitted reasoning reaches the configured runtime default");
-    for (const [reasoning, expected] of [["off", undefined], ["minimal", "low"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]]) {
-      const stream = provider.streamSimple(model, context, { sessionId: "worker", reasoning });
-      await stream.result();
-      assert.equal(captures.at(-1)!.reasoningEffort, expected, `${reasoning} translation`);
-    }
-    const overridden = provider.streamSimple(model, context, { sessionId: "worker", onPayload: (request: GenerateOptions) => ({ ...request, reasoningEffort: "medium" }) });
-    await overridden.result();
-    assert.equal(captures.at(-1)!.reasoningEffort, "medium", "payload effort remains authoritative");
-    (globalThis as any)[captureKey].emitUsage = { inputTokens: 100_000, cacheReadTokens: 400_000, outputTokens: 2_000, totalTokens: 50_000 };
-    try {
-      const normalized = await provider.streamSimple(model, context, { sessionId: "worker" }).result();
-      assert.equal(normalized.usage.totalTokens, 50_000);
-      assert.equal(normalized.usage.input + normalized.usage.cacheRead, 50_000);
-      assert.equal(normalized.usage.cacheRead, 40_000);
-      assert.equal(normalized.usage.input, 10_000);
-    } finally {
-      delete (globalThis as any)[captureKey].emitUsage;
-    }
-    assert.deepEqual(defaultEfforts, ["medium", "medium"], "discovery and inference runtimes both use medium fallback effort");
-    (globalThis as any)[captureKey].failDisposal = true;
-    try {
-      await assert.rejects(install(api), /unverified shutdown/, "startup must report a failed ACP shutdown");
-    } finally {
-      (globalThis as any)[captureKey].failDisposal = false;
+    for (const provider of ["openai", "agy-acp"]) {
+      const ctx = { mode: "tui", hasUI: true, model: { provider, id: "gemini-4-carbon" } } as ExtensionToolContext;
+      const result = await tool.execute("invented", { ticket: "invented" }, undefined, undefined, ctx);
+      assert.equal(result.isError, true);
+      assert.equal(result.terminate, true);
     }
   } finally {
-    await handlers.get("session_shutdown")?.();
-    for (const dir of new Set(captures.map(directory))) rmSync(dir, { recursive: true, force: true });
-    delete (globalThis as any)[captureKey];
-    rmSync(bundleDir, { recursive: true, force: true });
+    if (original === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = original;
   }
 });

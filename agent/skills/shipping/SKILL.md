@@ -1,6 +1,6 @@
 ---
 name: shipping
-description: Task-scoped Git delivery and cleanup. Use before creating worker worktrees, when committing/pushing, opening or landing PRs, running /ship, recovering an interrupted closeout, or consolidating completed tasks. Separates local, PR, shipped, and installed outcomes; preserves unrelated and active work.
+description: Task-scoped Git delivery and cleanup: worker worktrees, committing/pushing, PRs, /ship, and interrupted closeout recovery. Separates local, PR, shipped, and installed outcomes.
 ---
 
 # Shipping

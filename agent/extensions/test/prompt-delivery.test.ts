@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { build } from "esbuild";
 import { registerModes } from "../prompt-commands/modes.ts";
 import { REGULAR_SYSTEM_BLOCK, ORCHESTRATE_SYSTEM_BLOCK, FUSION_SYSTEM_BLOCK, WORK_SYSTEM_PROMPT, FUSION_PREFACE, PI_SYSTEM_BLOCK, UTOPIA_SYSTEM_BLOCK } from "../prompt-commands.ts";
@@ -34,7 +34,7 @@ const entries = readdirSync(root, { withFileTypes: true }).flatMap(item => {
   }
   return ["index.ts", "index.js"].map(name => join(path, name)).filter(existsSync).slice(0, 1);
 });
-const covered = new Set(["prompt-commands.ts", "continual-memory.ts", "user-profile.ts", "jev/index.ts", "crash-logger.ts"]);
+const covered = new Set(["prompt-commands.ts", "continual-memory.ts", "user-profile.ts", "jev/index.ts", "crash-logger.ts", "antigravity-native/index.ts"]);
 
 test("every before_agent_start extension is covered by delivery contract", () => {
   for (const entry of entries) {
@@ -43,6 +43,20 @@ test("every before_agent_start extension is covered by delivery contract", () =>
       assert.ok(covered.has(resolve(root, entry).slice(root.length + 1).replaceAll("\\", "/")), `uncovered handler: ${entry}`);
     }
   }
+});
+
+test("ACP transport does not replace or append to other providers' prompts", async () => {
+  const loader = new DefaultResourceLoader({ cwd: root, agentDir: resolve(root, ".."), settingsManager: SettingsManager.inMemory(),
+    noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true, noSkills: true,
+    additionalExtensionPaths: [join(root, "antigravity-native/index.ts")],
+  });
+  await loader.reload();
+  const { extensions, errors } = loader.getExtensions();
+  assert.deepEqual(errors, []);
+  const handlers = extensions[0]!.handlers.get("before_agent_start")!;
+  const options = { customPrompt: "Native base", appendSystemPrompt: "Private profile" };
+  for (const handler of handlers) assert.equal(await handler({ messageType: "user", prompt: "Normal chat", systemPromptOptions: options }, { model: { provider: "openai", id: "normal" } }), undefined);
+  assert.deepEqual(options, { customPrompt: "Native base", appendSystemPrompt: "Private profile" });
 });
 
 test("mode, memory and profile sections survive Pi and claude-bridge projection", async t => {
@@ -84,6 +98,7 @@ test("mode, memory and profile sections survive Pi and claude-bridge projection"
     const handlers: Record<string, Function[]> = {};
     const commands: Record<string, Function> = {};
     let nativeGuidance: { mode: string; instructions: string } | undefined;
+    const acpCards: { mode: string; instructions: string }[] = [];
     const pi: any = {
       on(name: string, fn: Function) { (handlers[name] ??= []).push(fn); },
       registerCommand(name: string, spec: any) { commands[name] = spec.handler; },
@@ -91,6 +106,7 @@ test("mode, memory and profile sections survive Pi and claude-bridge projection"
       events: { emit(name: string, data: any) {
         if (name === "pi:fusion:configure") data.acknowledged = true;
         if (name === "pi:modes:guidance") nativeGuidance = data;
+        if (name === "pi:antigravity:mode") acpCards.push(data);
       } }, getAllTools: () => [], getActiveTools: () => [], setActiveTools() {},
       getThinkingLevel: () => "off", setThinkingLevel() {}, setModel: async () => true,
     };
@@ -115,6 +131,12 @@ test("mode, memory and profile sections survive Pi and claude-bridge projection"
         fusion: FUSION_PREFACE + FUSION_SYSTEM_BLOCK,
       };
       assert.deepEqual(nativeGuidance, { mode, instructions: nativeCards[mode] ?? "" });
+      assert.equal(acpCards.length, 0, "non-ACP providers never receive an ACP mode card");
+      await handlers.before_agent_start[0]!({ prompt: "test", systemPromptOptions: { ...options } }, { ...ctx, model: { provider: "agy-acp", id: "selected" } });
+      const acp = acpCards.pop();
+      assert.equal(acp?.mode, mode);
+      assert.match(acp!.instructions, new RegExp(marker));
+      assert.doesNotMatch(acp!.instructions, /Caller base|Caller append|Profile delivery token|Continual memory/);
       assert.doesNotMatch(nativeGuidance!.instructions, /Caller base|Caller append|Profile delivery token|Continual memory/);
       const musePrompt = prepareRequest({ systemPrompt: current, messages: [{ role: "user", content: "Actual user request", timestamp: 0 }] }, dir).prompt;
       assert.match(musePrompt, new RegExp(marker), `${mode} Muse projection lost mode block`);

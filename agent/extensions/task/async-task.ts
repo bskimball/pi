@@ -38,6 +38,7 @@ import {
   taskAllowsFallback,
   resolveAgentThinking,
   resolveSubagentModelsAndThinking,
+  workerModelChain,
   THINKING_OVERRIDE_DESCRIPTION,
   scopeAttemptChain,
   hydraScopeProviders,
@@ -879,6 +880,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
   let nextId = 1;
   let dispatchSeq = 0;
   let agentBusy = false;
+  let directChat = () => false;
   let shuttingDown = false;
   let lastFleetKey = "";
   const dispatchWaitWakes = new Set<
@@ -1406,7 +1408,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
             })),
           },
         },
-        { triggerTurn: true },
+        { triggerTurn: !directChat() },
       );
     } catch {
       for (const w of pending) w.notifiedGeneration = w.generation - 1;
@@ -1482,7 +1484,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
           display: true,
           details: { id: worker.id, generation: worker.generation },
         },
-        { triggerTurn: true, deliverAs: "steer" },
+        { triggerTurn: !directChat(), deliverAs: "steer" },
       );
       worker.recoveryNotified = true;
     } catch {
@@ -1720,6 +1722,10 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
       if (scoped.error) return { error: scoped.error };
       attempts = scoped.attempts;
     }
+    const transport = workerModelChain(attempts, forcedFusionModel ?? params.rebind?.model ?? params.modelOverride);
+    if (transport.error) return { error: transport.error };
+    if (transport.notice && params.ctx?.hasUI) params.ctx.ui.notify(transport.notice, "info");
+    attempts = transport.attempts;
     if (thinkingRequest.thinking && !params.ctx) return { error: "Cannot verify requested thinking level without a model registry." };
     const thinkingError = params.ctx ? validateThinkingForAttempts(thinkingRequest.thinking, attempts, params.ctx.modelRegistry) : undefined;
     if (thinkingError) return { error: thinkingError };
@@ -4703,6 +4709,10 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
         ctx.ui.notify(DISPATCH_USAGE, "warning");
         return;
       }
+      if (ctx.model?.provider === "agy-acp") {
+        ctx.ui.notify("Send the worker request as a normal Antigravity chat message so the ACP session can request Pi delegation.", "info");
+        return;
+      }
       dispatchSeq += 1;
       const id = nextDispatchId(Date.now(), dispatchSeq);
       try {
@@ -4853,6 +4863,7 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
     uiPromptDepth = Math.max(0, uiPromptDepth - 1);
   });
   pi.on("session_start", (_event, ctx) => {
+    directChat = () => ctx?.model?.provider === "agy-acp";
     installFleetControl(fleetControl);
     if (process.env.PI_SUBAGENT !== "1") {
       installTaskExtensionRunner(extensionRunner);

@@ -2,13 +2,9 @@
 name: typesafe-ai
 license: MIT
 description: >
-  Build AI-powered software with TypeSafe: small units of AI intelligence you
-  can use like programming primitives. Its System One models, including Jev,
-  turn natural language and application state into typed judgments and
-  probabilities that code can combine. Use for TypeSafe integrations or explicit
-  evaluation of typed semantic judgments; preserve the chosen stack.
-  In this Pi config, also load when designing or calling the existing jev tool
-  (Choice/Score/Noul); evaluate in-session with that tool rather than a new client.
+  Build with TypeSafe System One models (including Jev) for typed semantic
+  judgments and probabilities. Use for TypeSafe integrations or, in this Pi
+  config, when designing or calling the existing jev tool (Choice/Score/Noul).
 ---
 
 # Build with TypeSafe

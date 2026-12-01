@@ -5,13 +5,13 @@
     "lint": "oxlint"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
-    "@types/node": "^26.6.6",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
+    "@types/node": "^26.6.11",
     "esbuild": "0.28.2",
-    "oxlint": "^1.93.0",
-    "typebox": "1.4.6",
+    "oxlint": "^1.95.0",
+    "typebox": "1.4.7",
     "typescript": "^7.0.2"
   },
   "peerDependencies": {
@@ -21,8 +21,8 @@
     "typebox": "*"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.2",
-    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
     "@pi/ui-kit": "file:packages/ui-kit",
     "diff": "9.0.0",
     "xstate": "^5.33.4"

@@ -36,6 +36,7 @@ import {
   taskAllowsFallback,
   resolveAgentThinking,
   resolveSubagentModelsAndThinking,
+  workerModelChain,
   THINKING_OVERRIDE_DESCRIPTION,
   stderrDiagnostic,
   WORK_CREW_AGENTS,
@@ -600,6 +601,10 @@ export default function (pi: ExtensionAPI) {
         (mode === "fusion" && !isFusionEphemeralAgent(params.agent) && !isWorkCrewAgent(params.agent) && agents.has(params.agent)) ||
         (mode === "utopia" && isFusionOnlyAgent(params.agent));
       if (forwardToSidekick) {
+        if (ctx.model?.provider === "agy-acp") return {
+          content: [{ type: "text", text: "This request starts a persistent sidekick. Call task_start explicitly for separate Pi approval." }],
+          isError: true, details: {},
+        };
         const request: {
           toolCallId: string;
           params: typeof params;
@@ -718,7 +723,9 @@ export default function (pi: ExtensionAPI) {
         emitEvent: (ev, payload) => pi.events.emit(ev, payload),
       });
       const thinking = thinkingRequest.thinking ?? resolved.thinking;
-      const attempts = resolved.attempts;
+      const { attempts, error: transportError, notice } = workerModelChain(resolved.attempts, modelResolution.model);
+      if (transportError) return { content: [{ type: "text", text: transportError }], isError: true, details: {} };
+      if (notice && ctx.hasUI) ctx.ui.notify(notice, "info");
       const thinkingError = validateThinkingForAttempts(thinkingRequest.thinking, attempts, ctx.modelRegistry);
       if (thinkingError) return { content: [{ type: "text", text: thinkingError }], isError: true, details: {} };
       if (resolved.error) {
