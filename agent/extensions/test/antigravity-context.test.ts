@@ -1,192 +1,152 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync, rmSync, mkdtempSync, mkdirSync, utimesSync, existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { rmSync, mkdtempSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
-import { DefaultResourceLoader, initTheme, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { ReplayCheckpoints, pruneStaleCheckpoints } from "../antigravity-native/context.ts";
-import type { GenerateOptions, RequestMessage } from "../antigravity-native/node_modules/pi-agy-acp/src/protocol.ts";
+import { DefaultResourceLoader, initTheme, SessionManager, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { completedDispatch, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
+import { AntigravitySession, compactTool, deniedKind, planTools } from "../antigravity-native/delegate.ts";
 
-const user = (id: string, text: string): RequestMessage => ({ id, role: "user", content: [{ type: "text", text }] });
-function directory(request: GenerateOptions): string {
-  const file = JSON.parse(request.system!.match(/Recovery checkpoint: ("[^\n]+?")\./)![1]);
-  const dir = dirname(file);
-  assert.ok(resolve(dir).startsWith(resolve(tmpdir()) + "/") || resolve(dir).startsWith(resolve(tmpdir()) + "\\"));
-  assert.ok(dir.includes("pi-agy-checkpoint-"));
-  return dir;
-}
+const exposure = (name: string, value: string) => ({ name, exposure: value });
+const fakeTool = (name: string, description = `${name} tool.`, parameters: Record<string, unknown> = { type: "object", properties: {} }) =>
+  ({ name, label: name, description, parameters, execute: async () => ({ content: [] }) });
+const toolCtx = (tools: ReturnType<typeof fakeTool>[]) => ({ tools } as unknown as ExtensionToolContext);
 
-test("checkpoints preserve system instructions and updates without changing their message order", () => {
-  const checkpoints = new ReplayCheckpoints();
-  const messages: RequestMessage[] = [
-    { role: "system", content: [{ type: "text", text: "ROLE_AND_PROFILE" }] },
-    user("task", "WORK_ORDER"),
-    { role: "system", content: [{ type: "text", text: "UPDATED_MODE" }] },
+test("compactTool keeps the schema contract while fitting agy's eager size", () => {
+  const long = "Start a specialist in an isolated session. " + "Detailed routing guidance sentence. ".repeat(60);
+  const raw = { name: "task_start", description: long, inputSchema: {
+    type: "object", required: ["agent", "prompt"],
+    properties: {
+      agent: { type: "string", description: "Agent to run. " + "One of many specialists. ".repeat(20) },
+      context: { type: "string", enum: ["fresh", "fork"], description: "Context mode. ".repeat(30) },
+      prompt: { type: "string", description: "Complete work order. ".repeat(30) },
+    },
+  } };
+  const small = compactTool(raw);
+  const bytes = Buffer.byteLength(JSON.stringify({ name: small.name, description: small.description, parameters: small.inputSchema }));
+  assert.ok(bytes <= 900, `compacted to ${bytes} bytes`);
+  assert.match(small.description, /^Start a specialist in an isolated session\./);
+  const schema = small.inputSchema as { required: string[]; properties: Record<string, { type: string; enum?: string[] }> };
+  assert.deepEqual(schema.required, ["agent", "prompt"]);
+  assert.deepEqual(Object.keys(schema.properties), ["agent", "context", "prompt"]);
+  assert.deepEqual(schema.properties.context!.enum, ["fresh", "fork"]);
+  const tiny = { name: "todo_read", description: "Read todos.", inputSchema: { type: "object", properties: {} } };
+  assert.equal(compactTool(tiny), tiny, "small tools pass through unchanged");
+});
+
+test("planTools exports the active Pi tool policy without agy-native duplicates and keeps the rest reachable", () => {
+  const big = (name: string) => fakeTool(name, `${name}. ` + "Long guidance. ".repeat(200), { type: "object", properties: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`p${i}`, { type: "string", description: "x".repeat(200) }])) });
+  const fillers = Array.from({ length: 120 }, (_, i) => big(`filler_${i}`));
+  const tools = [fakeTool("read"), fakeTool("edit"), fakeTool("bash"), fakeTool("tool_search"), fakeTool("antigravity_acp_turn"),
+    big("task_start"), fakeTool("task_wait"), fakeTool("codemode"), fakeTool("memory_write"), fakeTool("computer_use_click"), fakeTool("inactive_direct"), ...fillers];
+  const meta = [
+    ...tools.map(tool => exposure(tool.name, "direct")),
+    exposure("computer_use_click", "deferred"),
+    { name: "memory_write", exposure: "direct", promptGuidelines: ["Store durable facts only."] },
   ];
-  const request = checkpoints.prepare({ model: "test", messages, system: "PAYLOAD_SYSTEM" });
-  try {
-    assert.equal(request.messages, messages);
-    assert.match(request.system!, /PAYLOAD_SYSTEM/);
-    assert.match(readFileSync(join(directory(request), "history.json"), "utf8"), /UPDATED_MODE/);
-  } finally { rmSync(directory(request), { recursive: true, force: true }); }
+  const active = tools.map(tool => tool.name).filter(name => name !== "inactive_direct");
+  const plan = planTools(toolCtx(tools), meta, active);
+  const names = plan.tools.map(tool => tool.name);
+  for (const hidden of ["read", "edit", "tool_search", "antigravity_acp_turn", "computer_use_click", "inactive_direct"]) assert.ok(!names.includes(hidden), hidden);
+  for (const kept of ["bash", "task_start", "task_wait", "codemode", "memory_write", "pi_await_result"]) assert.ok(names.includes(kept), kept);
+  const total = plan.tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })), 0);
+  assert.ok(total <= 40_000, `exported schemas stay within the eager budget (${total} bytes)`);
+  assert.ok(plan.tools.every(tool => Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })) <= 900));
+  assert.ok(plan.viaCodemode.includes("computer_use_click"), "deferred tools stay reachable through codemode");
+  assert.ok(plan.viaCodemode.some(name => name.startsWith("filler_")), "budget overflow falls back to codemode");
+  assert.ok(!plan.viaCodemode.includes("read"), "agy-native duplicates are not advertised");
+  assert.deepEqual(plan.guidelines, ["Store durable facts only."]);
+  assert.ok(plan.full.some(tool => tool.name === "task_start" && tool.description.includes("Long guidance")));
+
+  const withoutCodemode = planTools(toolCtx(tools), meta, active.filter(name => name !== "codemode"));
+  assert.deepEqual(withoutCodemode.viaCodemode, []);
+  assert.ok(fillers.every(tool => withoutCodemode.tools.some(item => item.name === tool.name)), "without codemode no callable tool is dropped");
+  assert.deepEqual(planTools(toolCtx([]), [], []).tools, [], "no tools means no MCP server");
 });
 
-test("checkpoint stays stable across tool continuations and preserves images without private reasoning", () => {
-  const checkpoints = new ReplayCheckpoints();
-  const initial: GenerateOptions = { model: "test", sessionId: "lead", system: "MODE", messages: [user("u1", "Do not edit production")] };
-  const first = checkpoints.prepare(initial);
-  const dir = directory(first);
-  const pixels = Buffer.from("offline image bytes");
-  try {
-    const next = checkpoints.prepare({ ...initial, messages: [...initial.messages,
-      { id: "a1", role: "assistant", source: { kind: "model", provider: "test" }, content: [
-        { type: "reasoning", text: "PRIVATE_REASONING" },
-        { type: "tool-call", id: "call", name: "read", arguments: "{}" },
-      ] },
-      { id: "t1", role: "tool", toolCallId: "call", content: [{ type: "text", text: "DECISIVE_EVIDENCE" }, { type: "image", data: pixels.toString("base64"), mimeType: "image/png" }] },
-    ] });
-    assert.equal(next.system, first.system);
-    const history = readFileSync(join(dir, "history.json"), "utf8");
-    assert.match(history, /DECISIVE_EVIDENCE/);
-    assert.doesNotMatch(history, /PRIVATE_REASONING/);
-    const image = JSON.parse(history)[2].content[1];
-    assert.equal(image.type, "image-file");
-    assert.equal(dirname(image.path), dir);
-    assert.deepEqual(readFileSync(image.path), pixels);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+test("worker notices reach the next Antigravity turn once, and survive a failed turn", () => {
+  const manager = SessionManager.inMemory();
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const answer = (provider: string) => manager.appendMessage({ role: "assistant", provider, model: "m", api: "a", content: [{ type: "text", text: "done" }], usage, stopReason: "stop", timestamp: Date.now() });
+  const turn = (isError = false) => manager.appendMessage({ role: "toolResult", toolCallId: "t", toolName: "antigravity_acp_turn", content: [], isError, timestamp: Date.now() });
+  const notice = (text: string, type = "async-task-settled") => manager.appendCustomMessageEntry(type, text, true);
+  notice("before the previous model answered");
+  answer("openai");
+  notice("task_1 settled");
+  notice("unrelated", "fusion-sidekick-session");
+  assert.deepEqual(pendingNotices(manager.getBranch()), ["task_1 settled"], "first ACP turn starts after the previous model's answer");
+  turn(true);
+  assert.deepEqual(pendingNotices(manager.getBranch()), ["task_1 settled"], "a failed turn does not consume notices");
+  turn();
+  answer("agy-acp");
+  assert.deepEqual(pendingNotices(manager.getBranch()), [], "a completed turn consumed them");
+  notice("task_2 needs supervision", "async-task-recovery");
+  assert.deepEqual(pendingNotices(manager.getBranch()), ["task_2 needs supervision"]);
 });
 
-test("compaction retains original task, explicit handoff and pre-reset evidence; worker forks pin the new work order", () => {
-  const checkpoints = new ReplayCheckpoints(true);
-  const initial: GenerateOptions = { model: "test", sessionId: "worker", system: "WORKER", messages: [user("parent", "Unrelated parent task"), user("unit", "Owned path src/a.ts")] };
-  const first = checkpoints.prepare(initial);
-  const dir = directory(first);
-  try {
-    assert.match(first.system!, /Owned path src\/a.ts/);
-    assert.doesNotMatch(first.system!, /Unrelated parent task/);
-    checkpoints.prepare({ ...initial, messages: [...initial.messages, {
-      id: "a1", role: "assistant", source: { kind: "model", provider: "test" },
-      content: [{ type: "text", text: '```handoff\n{"findings":"Do not retry migration"}\n```' }],
-    }] });
-    checkpoints.reset();
-    const compacted = checkpoints.prepare({ ...initial, messages: [user("summary", "Compaction summary: validation pending")] });
-    assert.equal(compacted.system, first.system);
-    assert.match(readFileSync(join(dir, "history-1.json"), "utf8"), /Do not retry migration/);
-    const checkpoint = readFileSync(join(dir, "checkpoint.md"), "utf8");
-    assert.match(checkpoint, /Do not retry migration/);
-    assert.match(checkpoint, /validation pending/);
-    assert.equal(readFileSync(join(dir, "task.txt"), "utf8"), "Owned path src/a.ts");
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+test("worker role limits map onto Antigravity action kinds", () => {
+  const readOnly = { worker: true, active: ["read", "ffgrep", "codemode"] };
+  assert.equal(deniedKind(readOnly, "edit"), "file changes");
+  assert.equal(deniedKind(readOnly, "delete"), "file changes");
+  assert.equal(deniedKind(readOnly, "execute"), "terminal commands");
+  assert.equal(deniedKind(readOnly, "read"), undefined);
+  assert.equal(deniedKind({ worker: true, active: ["read", "bash"] }, "execute"), undefined);
+  assert.equal(deniedKind({ worker: true, active: ["edit"] }, "move"), undefined);
+  assert.equal(deniedKind({ worker: false, active: [] }, "edit"), undefined, "the lead follows its own Pi mode policy");
+  assert.equal(deniedKind(undefined, "edit"), undefined);
 });
 
-test("pinned ACP replay remains bounded while large omitted results are fully recoverable by line", async () => {
-  const bundleDir = mkdtempSync(join(tmpdir(), "pi-agy-replay-test-"));
-  const checkpoints = new ReplayCheckpoints();
-  const evidence = "x".repeat(180_000) + "DECISIVE_TAIL";
-  const request = checkpoints.prepare({ model: "test", sessionId: "large", system: "MODE", messages: [
-    user("original", "MUST_PRESERVE_CONSTRAINT"),
-    { id: "large-result", role: "tool", toolCallId: "call", content: [{ type: "text", text: evidence }] },
-    user("next", "Continue validation"),
-  ] });
-  const dir = directory(request);
-  try {
-    const outfile = join(bundleDir, "history.mjs");
-    await build({ entryPoints: ["agent/extensions/antigravity-native/node_modules/pi-agy-acp/src/history.ts"], outfile, bundle: true, platform: "node", format: "esm" });
-    const { replayPrompt } = await import(pathToFileURL(outfile).href);
-    const replay = JSON.stringify(replayPrompt(request.messages.slice(0, -1), request.messages.slice(-1)));
-    assert.match(replay, /omitted|truncated/);
-    assert.doesNotMatch(replay, /MUST_PRESERVE_CONSTRAINT/);
-    assert.match(request.system!, /MUST_PRESERVE_CONSTRAINT/);
-    const history = readFileSync(join(dir, "history.json"), "utf8");
-    assert.equal(JSON.parse(history)[1].content[0].text.chunks.join(""), evidence);
-    assert.ok(history.split("\n").every(line => Buffer.byteLength(line) < 16_000));
-    assert.match(history, /DECISIVE_TAIL/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(bundleDir, { recursive: true, force: true });
+test("a worker turn is cancelled the moment Antigravity starts an action its role forbids", async () => {
+  for (const [active, kind, cancelled] of [[["read"], "edit", true], [["read"], "read", false], [["read", "edit"], "edit", false], [["read"], "execute", true]] as const) {
+    const session = new AntigravitySession(process.cwd(), [], "", undefined, undefined, { worker: true, active }) as unknown as {
+      turn: Record<string, unknown>; onUpdate(update: Record<string, unknown>): void; close(): Promise<void>;
+    };
+    let stopped = false;
+    session.turn = { prompting: true, reply: "", truncated: false, stop: () => { stopped = true; }, update: () => {} };
+    session.onUpdate({ sessionUpdate: "tool_call", kind, title: "File guard.txt", status: "in_progress" });
+    assert.equal(stopped, cancelled, `${kind} with ${active.join(",")}`);
+    assert.equal(typeof session.turn.violation === "string", cancelled);
+    if (cancelled) assert.match(String(session.turn.violation), /does not allow/);
+    session.turn = undefined as never;
+    await session.close();
   }
 });
 
-test("sessions are isolated and branch switches do not reuse an abandoned handoff", () => {
-  const checkpoints = new ReplayCheckpoints();
-  const first = checkpoints.prepare({ model: "test", sessionId: "first", messages: [user("one", "FIRST_TASK"), {
-    id: "answer", role: "assistant", source: { kind: "model", provider: "test" },
-    content: [{ type: "text", text: '```handoff\n{"findings":"ABANDONED_DECISION"}\n```' }],
-  }] });
-  const second = checkpoints.prepare({ model: "test", sessionId: "second", messages: [user("two", "SECOND_TASK")] });
-  const firstDir = directory(first), secondDir = directory(second);
+test("native resume links follow the last completed dispatch, not other scopes, abandoned branches or checkpoints", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-agy-resume-"));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
   try {
-    assert.notEqual(firstDir, secondDir);
-    assert.doesNotMatch(second.system!, /FIRST_TASK/);
-    assert.doesNotMatch(readFileSync(join(secondDir, "checkpoint.md"), "utf8"), /ABANDONED_DECISION/);
-    checkpoints.reset(false);
-    checkpoints.prepare({ model: "test", sessionId: "first", messages: [user("one", "FIRST_TASK"), user("branch", "Different approach")] });
-    assert.doesNotMatch(readFileSync(join(firstDir, "checkpoint.md"), "utf8"), /ABANDONED_DECISION/);
+    const manager = SessionManager.create(root, join(root, "sessions"));
+    assert.equal(resumeLink(SessionManager.inMemory(), "scope"), undefined);
+    const start = manager.appendMessage({ role: "user", timestamp: Date.now(), content: "first turn" });
+    const reopen = (scope: string) => {
+      const link = resumeLink(SessionManager.open(manager.getSessionFile()!), scope)!;
+      try { return link.previous; } finally { link.close(); }
+    };
+    const bind = (ticket: string) => {
+      const link = resumeLink(manager, "scope")!;
+      try {
+        assert.throws(() => resumeLink(manager, "scope"), /already open/);
+        link.bind("native-session", ticket);
+      } finally { link.close(); }
+    };
+    const complete = (ticket: string, checkpoint = false, isError = false) => manager.appendMessage({ role: "toolResult", timestamp: Date.now(), toolCallId: ticket, toolName: "antigravity_acp_turn", content: [], isError, details: { checkpoint } });
+    bind("a");
+    assert.equal(reopen("scope"), undefined);
+    complete("a");
+    assert.equal(reopen("scope"), "native-session");
+    assert.equal(reopen("changed scope"), undefined);
+    manager.branch(start);
+    manager.appendMessage({ role: "user", timestamp: Date.now(), content: "alternate branch" });
+    assert.equal(reopen("scope"), undefined);
+    bind("b"); complete("b", true);
+    assert.equal(reopen("scope"), undefined);
+    bind("c"); complete("c", false, true);
+    assert.equal(completedDispatch(manager, "c"), false);
+    assert.equal(reopen("scope"), undefined);
   } finally {
-    rmSync(firstDir, { recursive: true, force: true });
-    rmSync(secondDir, { recursive: true, force: true });
-  }
-});
-
-test("anonymous short helper requests skip checkpoint creation and system injection", () => {
-  const checkpoints = new ReplayCheckpoints();
-  const request: GenerateOptions = {
-    model: "test",
-    system: "SUMMARIZER",
-    messages: [{ role: "system", content: [{ type: "text", text: "SYS" }] }, user("u1", "Summarize")],
-  };
-  const prepared = checkpoints.prepare(request);
-  assert.equal(prepared, request);
-  assert.equal(prepared.system, "SUMMARIZER");
-});
-
-test("lead checkpoint digest captures recent dialogue without reasoning and instructs relay retrieval", () => {
-  const checkpoints = new ReplayCheckpoints();
-  const request = checkpoints.prepare({
-    model: "test",
-    sessionId: "lead-digest",
-    messages: [
-      user("u1", "Start live SSH test"),
-      {
-        id: "a1", role: "assistant", source: { kind: "model", provider: "test" },
-        content: [{ type: "reasoning", text: "HIDDEN_THOUGHT" }, { type: "text", text: "Connected and verified auth handshake." }],
-      },
-      user("u2", "Now test saved password"),
-    ],
-  });
-  const dir = directory(request);
-  try {
-    assert.match(request.system!, /mcp_pi_pi_await_result/);
-    const checkpoint = readFileSync(join(dir, "checkpoint.md"), "utf8");
-    assert.match(checkpoint, /Recent conversation digest/);
-    assert.match(checkpoint, /Connected and verified auth handshake\./);
-    assert.doesNotMatch(checkpoint, /HIDDEN_THOUGHT/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("pruneStaleCheckpoints removes only expired checkpoint directories", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-agy-prune-test-"));
-  const stale = join(root, "pi-agy-checkpoint-stale");
-  const fresh = join(root, "pi-agy-checkpoint-fresh");
-  const unrelated = join(root, "other-dir");
-  try {
-    mkdirSync(stale);
-    mkdirSync(fresh);
-    mkdirSync(unrelated);
-    const now = Date.now();
-    const oldTime = new Date(now - 48 * 60 * 60 * 1000);
-    utimesSync(stale, oldTime, oldTime);
-    utimesSync(unrelated, oldTime, oldTime);
-    const removed = pruneStaleCheckpoints(root, 24 * 60 * 60 * 1000, now);
-    assert.equal(removed, 1);
-    assert.equal(existsSync(stale), false);
-    assert.equal(existsSync(fresh), true);
-    assert.equal(existsSync(unrelated), true);
-  } finally {
+    if (original === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = original;
     rmSync(root, { recursive: true, force: true });
   }
 });

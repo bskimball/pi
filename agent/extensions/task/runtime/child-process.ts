@@ -20,8 +20,12 @@ export function childToolArgs(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const args: string[] = [];
-  const injectedTools: string[] = [];
   const tools = def.tools?.split(",").map((tool) => tool.trim()).filter(Boolean) ?? [];
+  // An agy-acp worker hands its whole work order to Antigravity through this
+  // model-only transport, which is inert for every other model. Plain allowlists
+  // must name it; `+`/`-` modifier lists and `*` already keep it registered.
+  const plainAllowlist = !tools.some((tool) => tool.startsWith("+") || tool.startsWith("-") || tool === "*");
+  const injectedTools: string[] = plainAllowlist ? ["antigravity_acp_turn"] : [];
   // Pi's --tools keeps every MCP tool unless the list names MCP explicitly.
   // Fixed-role workers should not inherit unrelated service schemas. Discovery
   // roles retain MCP access; explicit MCP lists are already enforced by Pi.

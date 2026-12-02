@@ -114,7 +114,8 @@ export class FusionModelPicker implements Component, Focusable {
 export async function pickFusionModel(ctx: ExtensionContext, role: string, previous?: { provider: string; modelId: string }): Promise<PickerModel | undefined> {
   // The registry is loaded before extensions start; its configured-provider
   // snapshot is enough, and a refresh here made every pick slow.
-  const models = ctx.modelRegistry.getAvailable().filter(model => model.provider !== "agy-acp" || !role.toLowerCase().includes("sidekick"));
+  // Antigravity ACP sidekicks run as Antigravity subagents through the ACP extension.
+  const models = ctx.modelRegistry.getAvailable();
   if (!models.length) {
     ctx.ui.notify("No models available from configured providers. Use /login or check your provider configuration.", "warning");
     return undefined;

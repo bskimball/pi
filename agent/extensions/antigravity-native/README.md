@@ -1,33 +1,67 @@
-# Chat with Antigravity in Pi
+# Antigravity in Pi
 
-Open `/model`, search for `agy-acp`, and select a model. Send a normal chat message. No lead model, delegation command, or Gemini API key is needed. Only `agy-acp/*` uses this route. Switching back to OpenAI, xAI, or another Pi provider restores its normal agent loop.
+Open `/model`, search for `agy-acp`, and select a model. Send a normal chat message. No Gemini API key is needed. Only `agy-acp/*` uses this route. Switching back to OpenAI, xAI, or another Pi provider restores its normal agent loop.
 
 ```text
-Pi chat → selected Antigravity model → official agy acp session
-                                      ├─ Antigravity conversation and native tools
-                                      └─ local MCP → Pi tool policy → tool or specialist
+Pi lead chat or Pi task worker → selected Antigravity model → official agy acp session
+                                                             ├─ Antigravity conversation and native tools
+                                                             └─ local MCP → Pi tool policy → tool or specialist
 ```
+
+`agy-acp` works in two places:
+
+- **Lead chat:** a top-level Pi terminal or managed Apex chat.
+- **Pi worker:** a specialist or sidekick started with `task`, `task_start`, or `task_chain` whose model is `agy-acp/*`. Pi hands the worker's whole work order to an Antigravity session, which runs it as a subagent and returns the report.
 
 ## Setup and selection
 
-Use the official Antigravity CLI and sign in with your Google One subscription. In a fresh checkout, run `npm ci --legacy-peer-deps --ignore-scripts` in this directory and restart Pi. The extension looks for `agy` outside the workspace; set `PI_AGY_BIN` only if you need to specify a trusted absolute executable. Use Pi's TUI or a managed top-level Apex chat that presents approval dialogs.
+Use the official Antigravity CLI and sign in with your Google One subscription. No `npm install` is needed. The extension looks for `agy` outside the workspace; set `PI_AGY_BIN` only if you need to specify a trusted absolute executable.
 
-Opening `/model` refreshes the catalog. Pi lists the model families offered by your account, including Orchestrators, and exposes advertised effort variants through its thinking selector. On a subsequent launch Pi can reuse its cached catalog without starting `agy`. The live session must confirm the selected model and requested effort before receiving your prompt. If the subscription, selection, or required ACP capabilities cannot be verified, the turn stops instead of using another model or API.
+Opening `/model` refreshes the catalog. Pi lists the model families offered by your account, including Orchestrators, and exposes advertised effort variants through its thinking selector. On a later launch, and in every worker, Pi reuses that cached catalog without starting `agy`. The live session must confirm the selected model and requested effort before receiving the prompt. If the subscription, selection, or required ACP capabilities cannot be verified, the turn stops instead of using another model or API. The subscription check accepts Google One tiers (`g1-*`); set `PI_AGY_ALLOWED_TIER_PREFIXES` (comma-separated) for a different tier family.
 
 ### Tool permission mode
 
-Interactive `agy-acp` chats always use YOLO; there is no permission-mode setting. Pi launches chat with `agy acp --process-per-session --sandbox --dangerously-skip-permissions` and dispatches Pi tools without a bridge approval dialog. Catalog discovery does not use the flag. Pi still controls tool availability, validation, policy hooks and tool-specific confirmations; any permission request the CLI still sends is presented, not silently answered. The CLI's terminal sandbox does **not** sandbox tools executed by Pi. Use YOLO only in workspaces where you trust Antigravity to run those tools with your Pi process's access.
+`agy-acp` always uses YOLO; there is no permission-mode setting. Pi launches chat and workers with `agy acp --process-per-session --sandbox --dangerously-skip-permissions` and dispatches Pi tools without a bridge approval dialog. Catalog discovery does not use the flag. Pi still controls tool availability, validation, policy hooks and tool-specific confirmations. The CLI's terminal sandbox does **not** sandbox tools executed by Pi. Use YOLO only in workspaces where you trust Antigravity to run those tools with your Pi process's access.
 
-## What carries over
+## What Antigravity receives
 
-- **Conversation:** Subsequent messages and switches between `agy-acp` models use one ACP conversation while the project, mode instructions, and tool set remain unchanged. Switching away from ACP, changing branches in Pi's session tree, changing the mode/tool set, reloading Pi, or cancelling the turn ends that conversation. Pi retains its visible history but does not replay it into a new ACP session.
-- **Modes:** Pi supplies the active mode card through Antigravity's advertised additive prompt extension. Antigravity keeps its own agent instructions and tool loop. Pi does not send its assembled private system prompt, profile, memory, or transcript as model input.
-- **Tools:** Antigravity gets the tools Pi makes callable by the host, through an authenticated session-local loopback MCP server. Calls run through Pi's argument validation and tool hooks. Tools that Pi marks hidden or model-only (such as the `codemode` wrapper) are not exported; callable underlying tools are available directly. Antigravity's **own** operations use its sandbox and permission rules, not Pi's tool hooks. An approval requested by `agy` is shown separately. Only authorize workspace data and actions appropriate for the services involved.
-- **Specialists and sidekicks:** Ask for a Pi specialist in chat. Ordinary `task` and the available `task_*` tools run on Pi, including its mode restrictions. Starting a persistent sidekick requires explicit `task_start`. Workers use their configured worker-capable models and services; their fees and quotas are separate. An `agy-acp` lead is supported, but an unattended Pi worker cannot use this interactive transport. An explicitly pinned ACP sidekick must be changed in `/mode configure`; configured specialist fallback chains report when they use a different worker model. The bridge never invents a substitute.
-- **While busy:** Cancel or wait before sending the next direct prompt. Worker-settled notices are visible in Pi; collect a worker with `task_wait` during a turn, or send a follow-up to collect it later. A worker notice, `/task` steering command, automatic summarizer, or cache-warming request does not start an Antigravity inference turn. Hydra can still route worker-capable models; it does not pick this interactive transport automatically.
+- **Prompt:** the current user message (or a worker's work order) and its images. Pi does not send its transcript, assembled system prompt, `SYSTEM.md`, user profile, or continual-memory overview.
+- **Instructions:** sent through Antigravity's advertised additive prompt extension. For the lead: the active Pi mode card. For a worker: its role brief and handoff rules, exactly as Pi passed them on the command line. Both are followed by a short Pi bridge guide. The guide covers tool naming, how to continue long Pi calls, how workers report back, the role's limits, the Pi skills Antigravity does not already discover (with their file paths), and the exported tools' Pi usage rules.
+- **Worker notices:** when background workers settle or need supervision between turns, the next lead prompt starts with a `<pi_notices>` block. Settled workers do not wake an Antigravity lead on their own.
+- **Workspace context:** Antigravity loads its own rules, skills, and `AGENTS.md` from the working directory.
 
-Cancelling aborts in-flight nested calls and closes the MCP endpoint and ACP session. Cancelling an individual MCP request is supported when its response stream closes; the pinned MCP transport does not act on a cancellation notification alone. A previously started Pi background worker remains under Pi's normal `task_abort`/`task_close` lifecycle.
+## Tools
 
-## Why ACP instead of a model proxy?
+Antigravity gets Pi's active `direct` tools through an authenticated, session-local loopback MCP server named `pi`, so it sees them as `mcp_pi_<name>`. Calls run through Pi's argument validation and tool hooks.
 
-Google's [Antigravity Additional Terms](https://antigravity.google/terms/) expressly permit wrapping the unmodified harness in a third-party UI via ACP and supported customization such as MCP. They distinguish that from using service credentials outside the runtime or making the harness a raw model proxy for an external loop. This extension uses the [ACP interface](https://antigravity.google/docs/ide/extensions/acp): `agy` owns login, model execution, and tool decisions. The Pi provider entry schedules a local client operation; it does not implement inference or forward Pi history. This describes the integration, not a guarantee about account enforcement or how individual tools are used.
+- Pi's `read`, `write`, `edit`, `ls`, `find`, and `grep` are not exported because Antigravity's native file and search tools do the same job. `tool_search` and the ACP transport itself are not exported either.
+- `agy` declares MCP tools natively ("eager") smallest-first until roughly 55 KB of schemas, and leaves the rest lazy (name only). Per-tool `eager` settings are ignored on ACP-provided servers. Pi therefore shortens oversized tool descriptions to about 900 bytes each, keeping every parameter name, type, `required` list, and enum. It also keeps the exported set under 40 KB so the `task_*`, todo, and memory tools stay directly callable. The full descriptions go into the server's `instructions.md`.
+- Deferred tools (computer use, other MCP servers) and any tool trimmed for space stay reachable through `mcp_pi_codemode`. If codemode is not active, nothing is trimmed.
+- `agy` fails any MCP call after 180 seconds and ignores the ACP timeout setting. A Pi tool still running at 150 seconds is handed off: Antigravity gets a `call_id` and continues with `mcp_pi_pi_await_result`, while the Pi tool keeps running. Unfinished handed-off calls are cancelled when the turn ends.
+
+## Workers
+
+A worker's Pi tool allowlist decides which Pi tools it receives. `agy` 1.5.x ignores per-session filters on its own built-in tools, so role limits are enforced on Antigravity's reported actions. A worker whose allowlist has no `edit`/`write` must not change files, and one with no `bash`/`powershell` must not run commands. The worker is told this, and the moment Antigravity starts a disallowed action, Pi cancels the work order and ends the ACP process. Workers have nobody to ask, so a permission request is answered from the same role policy.
+
+Once settled, a worker accepts a new work order through `task_send` with `prompt`. It cannot take mid-turn steering.
+
+## Conversation and lifecycle
+
+- **Resume:** reopening the same saved Pi thread resumes the official Antigravity conversation, even after restarting Pi. Pi keeps a local link under `~/.pi/agent/antigravity-resume/` containing only the native session ID, a scope hash, and the last dispatch ticket. Only one running Pi instance can own that link. The scope is the Pi thread and working directory. A changed mode, tool set, or skill list reopens the same native conversation with updated instructions rather than starting over. A new thread, another working directory, an older branch without the linked turn, or a failed or interrupted native prompt starts fresh.
+- **Usage:** each answer reports Antigravity's token usage, and Pi's context meter shows Antigravity's live context size against its advertised window. Pi skips compaction on `agy-acp` threads because Antigravity manages its own context.
+- **Progress:** while a turn runs, Pi shows Antigravity's current action (thinking, tool titles) and the streamed reply.
+- **While busy:** cancel or wait before sending the next prompt. Jev advisories, `/task` steering, automatic summaries, and cache warming never start an Antigravity turn. Hydra does not route to this provider automatically.
+
+Cancelling aborts in-flight nested calls and closes the MCP endpoint and ACP session. A Pi background worker already started stays under Pi's normal `task_abort`/`task_close` lifecycle.
+
+## Terms of service
+
+Google's [Antigravity Additional Terms](https://antigravity.google/terms/) permit running the unmodified harness through supported interfaces: wrapping it in a third-party UI via ACP, calling it as a tool or subagent from another harness, using the CLI headless, and configuring it with MCP servers, skills, rules, and supported prompt extensions. They prohibit using Antigravity entitlements or OAuth tokens outside the official runtime, modifying the runtime, and using the harness as a raw model proxy for an external agent loop or inference backend.
+
+This extension stays on the permitted side:
+
+- `agy` owns login, model execution, conversation state, and the tool loop.
+- Pi neither reads nor forwards Antigravity credentials, and it removes Gemini/Google API keys from the child environment.
+- Each Pi turn or worker work order is one ACP prompt. Pi never replays its transcript or drives Antigravity's model step by step.
+
+This describes the integration, not a guarantee about account enforcement or how individual tools are used. The protocol and bridge code in `jsonrpc.ts` and `mcp-bridge.ts` are adapted from `pi-agy-acp` 0.2.3 (MIT).

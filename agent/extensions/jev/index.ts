@@ -287,6 +287,9 @@ export default function (pi: ExtensionAPI): void {
   // the first has paid the round trip.
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType === "custom") return undefined;
+    // Antigravity ACP turns forward only the user's prompt, so a Jev advisory would be
+    // computed and then discarded; skip the call.
+    if (ctx.model?.provider === "agy-acp") return undefined;
     workspaceId = workspaceIdForCwd(ctx.cwd);
     const config = loadFeatureConfig();
     const hydraActive = isHydraActive();

@@ -1,21 +1,143 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import type { AcpConfigOption, AcpInitializeResult, AcpNewSessionResult, AcpPermissionRequest, AcpPromptResult, AcpSessionUpdate } from "pi-agy-acp/src/acp-process.ts";
-import { JsonRpcPeer, JsonRpcRemoteError } from "pi-agy-acp/src/jsonrpc.ts";
-import { McpBridge, type BridgeCallRequest, type BridgeTool, type BridgeToolResult } from "pi-agy-acp/src/mcp-bridge.ts";
 import { createHost } from "./host.ts";
+import {
+  JsonRpcPeer, JsonRpcRemoteError,
+  type AcpConfigOption, type AcpInitializeResult, type AcpNewSessionResult, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionUpdate, type AcpUsage,
+} from "./jsonrpc.ts";
+import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from "./mcp-bridge.ts";
 
 const modelConfig = (configs?: AcpConfigOption[]) => configs?.find((option) => option.id === "model" || option.category === "model");
 const offeredModels = (config?: AcpConfigOption) => (config?.options ?? [])
   .flatMap((option) => "options" in option ? option.options : [option]).filter(({ value }) => typeof value === "string" && value.length > 0);
 const MAX_REPLY = 64_000;
+/** agy fails an MCP call after 180s (the ACP mcpServers entry cannot raise it), so hand long calls off before that. */
+export const RELAY_AFTER_MS = 150_000;
+const TURN_LIMIT_MS = 60 * 60_000;
 const errorResult = (text: string): BridgeToolResult => ({ isError: true, content: [{ type: "text", text }] });
-export const safeDisplay = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
-export function antigravityTools(ctx: ExtensionToolContext): BridgeTool[] {
-  // Only Pi's callable set: role allowlists, hidden and model-only declarations stay protected.
-  return ctx.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters as Record<string, unknown> }));
+const UNSAFE_DISPLAY = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+export const safeDisplay = (text: string) => text.replace(UNSAFE_DISPLAY, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+// ---------------------------------------------------------------------------
+// Tool plan: which Pi tools Antigravity sees, and in what shape.
+//
+// agy declares MCP tools natively ("eager") smallest-first until an aggregate
+// budget (~55 KB of schema JSON, measured with agy 1.5.22) is spent; the rest
+// become lazy (name only; schema read from disk; invoked via call_mcp_tool).
+// Per-tool `eager` and `timeoutSeconds` are ignored on ACP-provided servers, so
+// the core Pi tools must be small and the exported set must stay under budget.
+// ---------------------------------------------------------------------------
+
+/** Pi tools whose job agy's native file and search tools already do. */
+const NATIVE_DUPLICATES = new Set(["read", "write", "edit", "ls", "find", "grep"]);
+/** Pi plumbing that has no meaning inside an Antigravity turn. */
+const NEVER_EXPORT = new Set(["antigravity_acp_turn", "tool_search"]);
+export const AWAIT_TOOL = "pi_await_result";
+const MAX_TOOL_BYTES = 900;
+const EAGER_BUDGET_BYTES = 40_000;
+const PRIORITY = /^(task|todo_|memory_|codemode$|ask_user$|shipping$|worktree$)/;
+
+export interface ToolMeta { name: string; exposure?: string; promptGuidelines?: readonly string[] }
+export interface ToolPlan {
+  /** Compact MCP descriptors exported to Antigravity. */
+  tools: BridgeTool[];
+  /** Full descriptions of tools that had to be compacted. */
+  full: { name: string; description: string }[];
+  /** Callable Pi tools not exported directly; reachable through codemode. */
+  viaCodemode: string[];
+  /** promptGuidelines of the exported tools. */
+  guidelines: string[];
 }
+
+const schemaBytes = (tool: BridgeTool) => Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema }), "utf8");
+
+function shorten(text: string, max: number) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  const sentences = clean.match(/[^.!?]+[.!?]+(\s|$)/g) ?? [];
+  let out = "";
+  for (const sentence of sentences) {
+    if ((out + sentence).trim().length > max) break;
+    out += sentence;
+  }
+  return out.trim() || `${clean.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
+}
+
+function compactSchema(node: unknown, maxDescription: number): unknown {
+  if (Array.isArray(node)) return node.map(item => compactSchema(item, maxDescription));
+  if (node === null || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "description" && typeof value === "string") {
+      if (maxDescription > 0) out[key] = shorten(value, maxDescription);
+    } else if (key !== "examples" && key !== "$schema" && key !== "$id") {
+      out[key] = compactSchema(value, maxDescription);
+    }
+  }
+  return out;
+}
+
+/** Shrink one descriptor under the eager size target, preserving names, types, required, and enums. */
+export function compactTool(tool: BridgeTool, limit = MAX_TOOL_BYTES): BridgeTool {
+  if (schemaBytes(tool) <= limit) return tool;
+  let last = tool;
+  for (const [description, parameter] of [[400, 120], [280, 80], [200, 40], [160, 0], [100, 0]] as const) {
+    last = { name: tool.name, description: shorten(tool.description, description), inputSchema: compactSchema(tool.inputSchema, parameter) as Record<string, unknown> };
+    if (schemaBytes(last) <= limit) return last;
+  }
+  return last;
+}
+
+const AWAIT: BridgeTool = {
+  name: AWAIT_TOOL,
+  description: "Keep waiting (up to 2.5 min) for a Pi tool call that answered with a still-running call_id. Returns its result, or another still-running notice.",
+  inputSchema: { type: "object", properties: { call_id: { type: "string" } }, required: ["call_id"] },
+};
+
+export function planTools(ctx: ExtensionToolContext, meta: readonly ToolMeta[], active: readonly string[]): ToolPlan {
+  const info = new Map(meta.map(item => [item.name, item]));
+  const activeNames = new Set(active);
+  // Only Pi's callable set: role allowlists, hidden and model-only declarations stay protected.
+  const callable = ctx.tools.filter(tool => !NEVER_EXPORT.has(tool.name) && !NATIVE_DUPLICATES.has(tool.name) && tool.name !== AWAIT_TOOL);
+  const direct = callable.filter(tool => activeNames.has(tool.name) && (info.get(tool.name)?.exposure ?? "direct") === "direct");
+  const hasCodemode = direct.some(tool => tool.name === "codemode");
+  const compacted = direct.map(tool => {
+    const raw: BridgeTool = { name: tool.name, description: tool.description, inputSchema: tool.parameters as Record<string, unknown> };
+    const small = compactTool(raw);
+    return { raw, small, bytes: schemaBytes(small), changed: small !== raw };
+  });
+  // Without codemode nothing else could reach a dropped tool, so only trim for budget when it exists.
+  let total = compacted.reduce((sum, item) => sum + item.bytes, schemaBytes(AWAIT));
+  const dropped = new Set<string>();
+  if (hasCodemode) {
+    for (const item of [...compacted].filter(item => !PRIORITY.test(item.raw.name)).sort((a, b) => b.bytes - a.bytes)) {
+      if (total <= EAGER_BUDGET_BYTES) break;
+      dropped.add(item.raw.name);
+      total -= item.bytes;
+    }
+  }
+  const kept = compacted.filter(item => !dropped.has(item.raw.name));
+  const exported = new Set(kept.map(item => item.raw.name));
+  const guidelines = [...new Set(kept.flatMap(item => (info.get(item.raw.name)?.promptGuidelines ?? []).map(line => line.trim()).filter(Boolean)))];
+  return {
+    tools: kept.length ? [...kept.map(item => item.small), AWAIT] : [],
+    full: kept.filter(item => item.changed).map(item => ({ name: item.raw.name, description: item.raw.description })),
+    viaCodemode: hasCodemode ? callable.filter(tool => !exported.has(tool.name)).map(tool => tool.name) : [],
+    guidelines,
+  };
+}
+
+function bridgeContent(content: readonly unknown[]): BridgeContent[] {
+  return content.flatMap((part): BridgeContent[] => {
+    const item = part as { type?: string; text?: string; data?: string; mimeType?: string };
+    if (item.type === "text" && typeof item.text === "string") return [{ type: "text", text: item.text }];
+    if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") return [{ type: "image", data: item.data, mimeType: item.mimeType }];
+    return [];
+  });
+}
+
+// ---------------------------------------------------------------------------
 
 interface Turn {
   ctx: ExtensionToolContext;
@@ -24,9 +146,43 @@ interface Turn {
   prompting: boolean;
   reply: string;
   truncated: boolean;
+  activity?: string;
+  contextUsed?: number;
   checkpoint?: { text: string; isError: boolean };
+  violation?: string;
   stop: () => void;
   update: (text: string) => void;
+}
+
+interface Relay { name: string; done: Promise<BridgeToolResult>; settled?: BridgeToolResult }
+
+export interface TurnUsage { input: number; output: number; cacheRead: number; cacheWrite: number; total: number; context?: number; contextSize?: number }
+export interface TurnAnswer { text: string; usage?: TurnUsage; checkpoint?: boolean; isError?: boolean }
+/** A Pi worker's role, as granted by its Pi tool allowlist. */
+export interface WorkerRole { worker: boolean; active: readonly string[] }
+
+const EDIT_KINDS = new Set(["edit", "delete", "move"]);
+/** The Antigravity action kind a Pi role does not permit, if any. */
+export function deniedKind(role: WorkerRole | undefined, kind: unknown): string | undefined {
+  if (!role?.worker || typeof kind !== "string") return undefined;
+  const canEdit = role.active.includes("edit") || role.active.includes("write");
+  const canExecute = role.active.includes("bash") || role.active.includes("powershell");
+  if (EDIT_KINDS.has(kind) && !canEdit) return "file changes";
+  if (kind === "execute" && !canExecute) return "terminal commands";
+  return undefined;
+}
+
+const allowedTiers = () => (process.env.PI_AGY_ALLOWED_TIER_PREFIXES ?? "g1-").split(",").map(prefix => prefix.trim()).filter(Boolean);
+
+function within<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise(resolve => {
+    const done = (value: T | undefined) => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); resolve(value); };
+    const onAbort = () => done(undefined);
+    const timer = setTimeout(() => done(undefined), ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(done, () => done(undefined));
+  });
 }
 
 export class AntigravitySession {
@@ -35,6 +191,9 @@ export class AntigravitySession {
   private readonly secret = randomBytes(32).toString("hex");
   private readonly bridge: McpBridge;
   private readonly lifetime = new AbortController();
+  private readonly toolNames: Set<string>;
+  private readonly relays = new Map<string, Relay>();
+  private relaySeq = 0;
   private peer?: JsonRpcPeer;
   private sessionId?: string;
   private acceptsImages = false;
@@ -43,17 +202,29 @@ export class AntigravitySession {
   private turn?: Turn;
   private starting?: Promise<void>;
   private closing?: Promise<void>;
+  contextSize?: number;
 
-  constructor(private readonly cwd: string, private readonly tools: BridgeTool[], private readonly instructions = "") {
+  constructor(
+    private readonly cwd: string,
+    private readonly tools: BridgeTool[],
+    private readonly instructions = "",
+    private readonly resumeId?: string,
+    mcpInstructions?: string,
+    private readonly role?: WorkerRole,
+  ) {
+    this.toolNames = new Set(tools.map(tool => tool.name));
     this.bridge = new McpBridge({
       authorize: (key, bearer) => !this.lifetime.signal.aborted && key === this.tenant && bearer !== undefined &&
         /^[a-f0-9]{64}$/.test(bearer) && timingSafeEqual(Buffer.from(this.secret), Buffer.from(bearer)),
       listTools: (key) => key === this.tenant ? tools : [],
       callTool: (request) => this.callTool(request),
+      instructions: mcpInstructions,
     }, { keepAliveMs: 10_000 });
   }
 
-  private async approve(turn: Turn, title: string, text: string, signal: AbortSignal) {
+  private async approve(turn: Turn, title: string, text: string, signal: AbortSignal, kind?: string) {
+    // A headless worker has nobody to ask: allow only what its Pi role permits.
+    if (this.role?.worker) return turn.prompting && !signal.aborted && !deniedKind(this.role, kind);
     if (turn.awaitingApproval || text.length > 8_000 || signal.aborted) return false;
     turn.awaitingApproval = true;
     try {
@@ -62,19 +233,57 @@ export class AntigravitySession {
     } finally { turn.awaitingApproval = false; }
   }
 
-  private async callTool(request: BridgeCallRequest): Promise<BridgeToolResult> {
-    const turn = this.turn;
-    if (!turn?.prompting || request.tenantKey !== this.tenant || (request.conversationId !== undefined && request.conversationId !== this.sessionId) ||
-        !this.tools.some(({ name }) => request.name === name)) return errorResult("Tool unavailable to this Antigravity session.");
-    const signal = AbortSignal.any([turn.signal, request.signal]);
-    if (signal.aborted) return errorResult("ACP turn ended or was cancelled.");
-    const { result, isError } = await turn.ctx.executeTool(request.name, request.arguments, { signal });
+  private show(turn: Turn) {
+    const activity = turn.activity ? `\n\n› ${turn.activity}` : "";
+    turn.update(turn.reply ? `${turn.reply}${activity}` : turn.activity ? `Antigravity: ${turn.activity}` : "Waiting for Antigravity…");
+  }
+
+  private async execute(turn: Turn, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<BridgeToolResult> {
+    const { result, isError } = await turn.ctx.executeTool(name, args, { signal });
     if (result.terminate) {
       turn.prompting = false;
       turn.checkpoint = { text: result.content.filter(part => part.type === "text").map(part => part.text).join("\n") || "Pi stopped the turn at a tool checkpoint.", isError };
       turn.stop();
     }
-    return { content: result.content, isError };
+    return { content: bridgeContent(result.content), isError };
+  }
+
+  private relayNotice(id: string, name: string): BridgeToolResult {
+    return { content: [{ type: "text", text: `Pi is still running ${name} (call_id ${id}). Call mcp_pi_${AWAIT_TOOL} with {"call_id":"${id}"} to keep waiting. Do not call ${name} again for this work.` }] };
+  }
+
+  private async awaitRelay(id: string, signal: AbortSignal): Promise<BridgeToolResult> {
+    const relay = this.relays.get(id);
+    if (!relay) return errorResult(`Unknown or already collected call_id ${JSON.stringify(id)}.`);
+    const result = relay.settled ?? await within(relay.done, RELAY_AFTER_MS, signal);
+    if (!result) return this.relayNotice(id, relay.name);
+    this.relays.delete(id);
+    return result;
+  }
+
+  private async callTool(request: BridgeCallRequest): Promise<BridgeToolResult> {
+    const turn = this.turn;
+    if (!turn?.prompting || request.tenantKey !== this.tenant || (request.conversationId !== undefined && request.conversationId !== this.sessionId) ||
+        !this.toolNames.has(request.name)) return errorResult("Tool unavailable to this Antigravity session.");
+    const callSignal = AbortSignal.any([turn.signal, request.signal]);
+    if (callSignal.aborted) return errorResult("ACP turn ended or was cancelled.");
+    if (request.name === AWAIT_TOOL) return this.awaitRelay(String(request.arguments.call_id ?? ""), callSignal);
+    // Until a call is handed off, cancelling the MCP request cancels the Pi tool.
+    // After hand-off only the end of the Antigravity turn does.
+    const cancel = new AbortController();
+    const onCancel = () => cancel.abort();
+    request.signal.addEventListener("abort", onCancel, { once: true });
+    const done = this.execute(turn, request.name, request.arguments, AbortSignal.any([turn.signal, cancel.signal]))
+      .catch((error: unknown) => errorResult(error instanceof Error ? error.message : String(error)));
+    const result = await within(done, RELAY_AFTER_MS, callSignal);
+    if (result) { request.signal.removeEventListener("abort", onCancel); return result; }
+    if (callSignal.aborted) { cancel.abort(); return errorResult("ACP turn ended or the tool call was cancelled."); }
+    request.signal.removeEventListener("abort", onCancel);
+    const id = `pi-${++this.relaySeq}`;
+    const relay: Relay = { name: request.name, done };
+    void done.then(value => { relay.settled = value; });
+    this.relays.set(id, relay);
+    return this.relayNotice(id, request.name);
   }
 
   async catalog(signal: AbortSignal) {
@@ -91,6 +300,46 @@ export class AntigravitySession {
     return this.starting ??= this.start(AbortSignal.any([signal, this.lifetime.signal]), purpose);
   }
 
+  private onUpdate(update: AcpSessionUpdate) {
+    if (update.sessionUpdate === "config_option_update") this.model = modelConfig(update.configOptions);
+    if (update.sessionUpdate === "usage_update" && typeof update.size === "number" && update.size > 0) this.contextSize = update.size;
+    const turn = this.turn;
+    if (!turn?.prompting) return;
+    switch (update.sessionUpdate) {
+      case "usage_update":
+        if (typeof update.used === "number") turn.contextUsed = update.used;
+        return;
+      case "agent_thought_chunk":
+        if (!turn.activity) { turn.activity = "thinking"; this.show(turn); }
+        return;
+      case "tool_call":
+      case "tool_call_update": {
+        const denied = update.status !== "failed" ? deniedKind(this.role, update.kind) : undefined;
+        if (denied && !turn.violation) {
+          // agy 1.5.x ignores per-session tool filters, so a role limit is enforced by ending the work order.
+          turn.violation = `Antigravity started ${denied} (${safeDisplay(String(update.title ?? update.kind)).slice(0, 120)}), which this Pi worker role does not allow. Pi cancelled the work order.`;
+          turn.prompting = false;
+          turn.stop();
+          return;
+        }
+        const title = typeof update.title === "string" && update.title ? safeDisplay(update.title).slice(0, 120) : undefined;
+        if (update.status === "completed" || update.status === "failed") turn.activity = undefined;
+        else if (title) turn.activity = title;
+        this.show(turn);
+        return;
+      }
+      case "agent_message_chunk": {
+        if (update.content?.type !== "text" || typeof update.content.text !== "string") return;
+        const remaining = MAX_REPLY - turn.reply.length;
+        turn.truncated ||= update.content.text.length > remaining;
+        if (remaining <= 0) return;
+        turn.reply += update.content.text.slice(0, remaining);
+        turn.activity = undefined;
+        this.show(turn);
+      }
+    }
+  }
+
   private async start(signal: AbortSignal, purpose: "catalog" | "chat") {
     if (this.tools.length) await this.bridge.start();
     signal.throwIfAborted();
@@ -104,30 +353,22 @@ export class AntigravitySession {
         const action = request?.toolCall;
         const once = request?.options?.find((option) => option.kind === "allow_once");
         const reject = request?.options?.find((option) => option.kind === "reject_once");
-        const allowed = once && action && await this.approve(turn, "Allow this Antigravity action once?", `${action.title ?? action.kind ?? "Action"}\n${JSON.stringify(action.rawInput ?? action, null, 2)}`, turn.signal);
+        const allowed = once && action && await this.approve(turn, "Allow this Antigravity action once?", `${action.title ?? action.kind ?? "Action"}\n${JSON.stringify(action.rawInput ?? action, null, 2)}`, turn.signal, action.kind);
         const selected = allowed ? once : reject;
         return { outcome: selected ? { outcome: "selected", optionId: selected.optionId } : { outcome: "cancelled" } };
       },
       onNotification: (method, params) => {
-        const turn = this.turn;
         if (method !== "session/update") return;
         const event = params as { sessionId?: string; update?: AcpSessionUpdate } | undefined;
-        const update = event?.update;
-        if (!this.sessionId || event?.sessionId !== this.sessionId) return;
-        if (update?.sessionUpdate === "config_option_update") this.model = modelConfig(update.configOptions);
-        if (!turn?.prompting || update?.sessionUpdate !== "agent_message_chunk" || update.content?.type !== "text" || typeof update.content.text !== "string") return;
-        const remaining = MAX_REPLY - turn.reply.length;
-        turn.truncated ||= update.content.text.length > remaining;
-        if (remaining <= 0) return;
-        turn.reply += update.content.text.slice(0, remaining);
-        turn.update(turn.reply);
+        if (!this.sessionId || event?.sessionId !== this.sessionId || !event.update) return;
+        this.onUpdate(event.update);
       },
       onClose() { child.terminate(); },
     });
     this.peer = link;
     void child.exited.then(() => link.close(new Error("Antigravity ACP process exited.")));
     const options = { signal, timeoutMs: 60_000 };
-    const init = await link.request<AcpInitializeResult & { agentCapabilities?: { mcpCapabilities?: { http?: boolean }; _meta?: { antigravity?: { systemPrompt?: { append?: boolean } } } } }>("initialize", {
+    const init = await link.request<AcpInitializeResult>("initialize", {
       protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "pi-antigravity", version: "1.0.0" },
     }, options);
     if (init.protocolVersion !== 1 || (this.tools.length && !init.agentCapabilities?.mcpCapabilities?.http)) {
@@ -135,15 +376,20 @@ export class AntigravitySession {
     }
     if (this.instructions && !init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append) throw new Error("Antigravity does not offer the prompt extension required for this Pi mode.");
     this.acceptsImages = init.agentCapabilities?.promptCapabilities?.image === true;
-    const session = await link.request<AcpNewSessionResult>("session/new", {
+    if (this.resumeId && !init.agentCapabilities?.sessionCapabilities?.resume) throw new Error("This Antigravity CLI cannot resume the saved conversation. Start a new Pi thread to start fresh.");
+    const session = await link.request<AcpNewSessionResult>(this.resumeId ? "session/resume" : "session/new", {
       cwd: this.cwd,
+      ...(this.resumeId ? { sessionId: this.resumeId } : {}),
       ...(this.instructions ? { _meta: { antigravity: { systemPrompt: { append: this.instructions } } } } : {}),
       mcpServers: this.tools.length ? [{ type: "http", name: "pi", url: `${this.bridge.url}/${this.tenant}`, headers: [{ name: "Authorization", value: `Bearer ${this.secret}` }] }] : [],
     }, options);
-    if (typeof session.sessionId !== "string" || !session.sessionId) throw new Error("Antigravity did not return a session ID.");
-    this.sessionId = session.sessionId;
-    if (!session._meta?.antigravity?.tier?.id?.startsWith("g1-")) {
-      throw new Error("Could not verify a Google One Antigravity subscription. Sign in with your subscription account in agy; no Gemini API fallback is used.");
+    const id = session.sessionId ?? this.resumeId;
+    if (typeof id !== "string" || !id || (this.resumeId && id !== this.resumeId)) throw new Error("Antigravity did not confirm the expected session.");
+    this.sessionId = id;
+    const tier = session._meta?.antigravity?.tier;
+    if (!tier?.id || !allowedTiers().some(prefix => tier.id!.startsWith(prefix))) {
+      const seen = tier?.id ? ` (agy reported ${safeDisplay(tier.name ?? tier.id).slice(0, 80)})` : "";
+      throw new Error(`Could not verify an Antigravity subscription tier${seen}. Sign in to agy with your subscription account; no Gemini API fallback is used. For a different subscription tier family, set PI_AGY_ALLOWED_TIER_PREFIXES.`);
     }
     this.model = modelConfig(session.configOptions);
     this.inventory = session.models?.availableModels?.map(item => item.modelId) ?? [];
@@ -168,10 +414,17 @@ export class AntigravitySession {
     if (this.model?.currentValue !== modelId || result.configOptions?.find(option => option.id === thought.id)?.currentValue !== effort) throw new Error("Antigravity did not confirm the selected model and thinking level.");
   }
 
-  async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"]): Promise<{ text: string; checkpoint?: boolean; isError?: boolean }> {
+  private usage(raw: AcpUsage | undefined, turn: Turn): TurnUsage | undefined {
+    if (!raw && turn.contextUsed === undefined) return undefined;
+    const n = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+    const input = n(raw?.inputTokens), output = n(raw?.outputTokens) + n(raw?.thoughtTokens), cacheRead = n(raw?.cachedReadTokens), cacheWrite = n(raw?.cachedWriteTokens);
+    return { input, output, cacheRead, cacheWrite, total: n(raw?.totalTokens) || input + output + cacheRead + cacheWrite, context: turn.contextUsed, contextSize: this.contextSize };
+  }
+
+  async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"], bind: (sessionId: string) => void): Promise<TurnAnswer> {
     if (this.turn) throw new Error("Antigravity is already answering a prompt.");
     const controller = new AbortController();
-    const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(15 * 60_000), ...(signal ? [signal] : [])]);
+    const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(TURN_LIMIT_MS), ...(signal ? [signal] : [])]);
     const turn: Turn = { ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, stop: () => controller.abort(), update };
     this.turn = turn;
     try {
@@ -179,25 +432,31 @@ export class AntigravitySession {
       await this.open(runSignal, "chat");
       await this.select(modelId, effort, runSignal);
       if (!this.acceptsImages && prompt.some((block) => block.type === "image")) throw new Error("This Antigravity CLI does not support image input over ACP.");
+      bind(this.sessionId!);
       turn.prompting = true;
       const result = await this.peer!.request<AcpPromptResult>("session/prompt", { sessionId: this.sessionId, prompt }, { signal: runSignal });
       turn.prompting = false;
       if (result.stopReason !== "end_turn") throw new Error(`Antigravity did not complete the turn (${safeDisplay(String(result.stopReason)).slice(0, 80)}).`);
       if (this.tools.length && !this.bridge.hasHandshake(this.tenant)) throw new Error("Antigravity did not connect to the Pi MCP tools.");
-      return { text: turn.reply + (turn.truncated ? "\n[Antigravity response truncated]" : "") };
+      const pending = [...this.relays.entries()].filter(([, relay]) => !relay.settled).map(([id, relay]) => `${relay.name} (${id})`);
+      const note = pending.length ? `\n\n[Pi cancelled unfinished tool calls when the turn ended: ${pending.join(", ")}]` : "";
+      return { text: turn.reply + (turn.truncated ? "\n[Antigravity response truncated]" : "") + note, usage: this.usage(result.usage, turn) };
     } catch (error) {
+      if (turn.prompting && this.sessionId && process.platform !== "win32") this.peer?.notify("session/cancel", { sessionId: this.sessionId });
       const cancelled = runSignal.aborted;
-      await this.close();
+      if (turn.violation) throw new Error(turn.violation);
       if (turn.checkpoint !== undefined) return { ...turn.checkpoint, checkpoint: true };
-      if (cancelled) throw new Error("Antigravity turn was cancelled or timed out. The next prompt starts a new ACP conversation.");
+      if (cancelled) throw new Error("Antigravity turn was cancelled or timed out.");
       if (error instanceof JsonRpcRemoteError) {
         if (error.rpc.code === -32000) throw new Error("Antigravity authentication is required. Sign in with agy using your subscription account.");
+        if (error.method === "session/resume") throw new Error(`Antigravity could not reopen this conversation (code ${error.rpc.code}). Retry, or start a new Pi thread for a fresh conversation.`);
         throw new Error(`Antigravity ACP rejected ${error.method} (code ${error.rpc.code}). See agy's local ACP log for details.`);
       }
       throw error;
     } finally {
       turn.prompting = false;
-      controller.abort();
+      controller.abort(); // Ends every Pi tool call still running for this turn, including handed-off ones.
+      this.relays.clear();
       this.turn = undefined;
     }
   }
@@ -212,7 +471,10 @@ export class AntigravitySession {
     this.lifetime.abort();
     await this.starting?.catch(() => {});
     const { peer, sessionId } = this;
-    if (prompting && sessionId) peer?.notify("session/cancel", { sessionId });
+    // On Windows taskkill /T needs the live front process. Do not let session/close
+    // race it by starting a competing teardown of the same worker.
+    if (process.platform === "win32") peer?.close(new Error("Stopping Antigravity ACP process tree."));
+    if (prompting && sessionId && !peer?.isClosed) peer?.notify("session/cancel", { sessionId });
     await this.bridge.close();
     if (sessionId && !peer?.isClosed) await peer?.request("session/close", { sessionId }, { timeoutMs: 5_000 }).catch(() => {});
     peer?.close(new Error("Antigravity ACP session closed."));

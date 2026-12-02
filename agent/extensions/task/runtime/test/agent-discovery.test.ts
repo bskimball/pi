@@ -38,12 +38,10 @@ describe("apexBrowser opt-in", () => {
 });
 
 describe("modelAttempts", () => {
-  it("does not launch interactive ACP as a worker or silently substitute for a pinned model", () => {
+  it("runs Antigravity ACP workers as subagents without substituting the pinned model", () => {
     const chain = ["agy-acp/gemini-4-neon", "openai/worker"];
-    assert.deepEqual(workerModelChain(chain).attempts, ["openai/worker"]);
-    assert.match(workerModelChain(chain).notice!, /configured worker fallback openai\/worker/);
-    assert.match(workerModelChain(chain, chain[0]).error!, /not a Pi worker backend/);
-    assert.match(workerModelChain(chain.slice(0, 1)).error!, /not a Pi worker backend/);
+    assert.deepEqual(workerModelChain(chain), { attempts: chain });
+    assert.deepEqual(workerModelChain(chain.slice(0, 1), chain[0]), { attempts: ["agy-acp/gemini-4-neon"] });
     assert.deepEqual(workerModelChain([undefined, "other/model"]).attempts, [undefined, "other/model"]);
   });
   const oracle = def({

@@ -3,8 +3,14 @@ import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { AcpSpawner } from "pi-agy-acp/src/acp-process.ts";
+import type { Readable, Writable } from "node:stream";
 
+type AcpSpawner = (argv: readonly string[], cwd: string) => {
+  stdin: Writable;
+  stdout: Readable;
+  exited: Promise<{ code: number | null; signal: string | null }>;
+  terminate(): void;
+};
 const windows = process.platform === "win32";
 
 export function resolveAgy(cwd: string): string {
@@ -76,7 +82,7 @@ export function createHost() {
       });
       proc.once("exit", (code, signal) => { rootExited = true; resolve({ code, signal }); });
     });
-    return { stdin: proc.stdin, stdout: proc.stdout, exited, stderrTail: () => "", terminate };
+    return { stdin: proc.stdin!, stdout: proc.stdout!, exited, terminate };
   };
   return {
     spawnAcp,

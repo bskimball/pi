@@ -15,7 +15,7 @@ describe("childToolArgs", () => {
     assert.deepEqual(childToolArgs({ apexBrowser: true, tools: "read, bash" }, "task", env), [
       "--extension", "/browser.ts", "--extension", "/browser-agent.ts",
       "--exclude-tools", "task,mcp__*,browser_task",
-      "--tools", `read,bash,${browserTools},browser_run`,
+      "--tools", `read,bash,antigravity_acp_turn,${browserTools},browser_run`,
     ]);
   });
 
@@ -23,7 +23,7 @@ describe("childToolArgs", () => {
     for (const key of ["APEX_BROWSER_URL", "APEX_BROWSER_TOKEN", "APEX_BROWSER_EXTENSION_PATH"]) {
       for (const value of [undefined, "", "  "]) {
         assert.deepEqual(childToolArgs({ apexBrowser: true, tools: "read" }, "task", { ...env, [key]: value }), [
-          "--exclude-tools", "task,mcp__*", "--tools", "read",
+          "--exclude-tools", "task,mcp__*", "--tools", "read,antigravity_acp_turn",
         ]);
       }
     }
@@ -38,13 +38,13 @@ describe("childToolArgs", () => {
     assert.deepEqual(childToolArgs({ apexBrowser: true, tools: "read" }, "task", legacy), [
       "--extension", "/legacy-browser.ts",
       "--exclude-tools", "task,mcp__*,browser_task",
-      "--tools", `read,${browserTools}`,
+      "--tools", `read,antigravity_acp_turn,${browserTools}`,
     ]);
   });
 
   it("does not inject for an agent without opt-in", () => {
     assert.deepEqual(childToolArgs({ tools: "read" }, "task", env), [
-      "--exclude-tools", "task,mcp__*", "--tools", "read",
+      "--exclude-tools", "task,mcp__*", "--tools", "read,antigravity_acp_turn",
     ]);
   });
 
@@ -63,7 +63,11 @@ describe("childToolArgs", () => {
   });
 
   it("preserves explicit MCP lists and dynamic discovery roles", () => {
-    for (const tools of ["read,mcp__context7__*", "read,tool_search", "read,codemode", "+codemode", "*"]) {
+    for (const tools of ["read,mcp__context7__*", "read,tool_search", "read,codemode"]) {
+      assert.deepEqual(childToolArgs({ tools }, "task", {}), ["--exclude-tools", "task", "--tools", `${tools},antigravity_acp_turn`]);
+    }
+    // Modifier lists and `*` keep every registered tool, including the ACP transport.
+    for (const tools of ["+codemode", "*"]) {
       assert.deepEqual(childToolArgs({ tools }, "task", {}), ["--exclude-tools", "task", "--tools", tools]);
     }
   });

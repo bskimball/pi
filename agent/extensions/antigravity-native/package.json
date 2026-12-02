@@ -6,8 +6,5 @@
     "extensions": [
       "./index.ts"
     ]
-  },
-  "dependencies": {
-    "pi-agy-acp": "0.2.3"
   }
 }

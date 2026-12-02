@@ -9,9 +9,6 @@
     "npm:pi-claude-bridge",
     "npm:@amaster.ai/pi-computer-use"
   ],
-  "extensions": [
-    "-extensions/antigravity-ua.ts"
-  ],
   "skills": [],
   "pi-computer-use": {
     "mode": "bundled",

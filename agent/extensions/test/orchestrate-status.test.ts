@@ -875,7 +875,7 @@ test("Hydra actively reads Claude subscription usage and retains known quota whe
       assert.equal(new Headers(init?.headers).get("chatgpt-account-id"), "account-fixture");
       return Response.json({ rate_limit: { primary_window: { used_percent: 35 }, secondary_window: { used_percent: 10 } }, model_usage: { "gpt-6-astra": { available: astraAvailable } } });
     }
-    if (String(url).includes("googleapis.com")) return Response.json({ models: { "gemini-4-argon-high": { quotaInfo: { remainingFraction: 0.95 } } } });
+    assert.ok(!String(url).includes("googleapis.com"), "Antigravity OAuth credentials are never used outside agy");
     assert.equal(String(url), "https://api.anthropic.com/api/oauth/usage");
     assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer fixture-token");
     probes++;
@@ -910,8 +910,8 @@ test("Hydra actively reads Claude subscription usage and retains known quota whe
 
     writeFileSync(path, JSON.stringify({ schema: 1, source: "live", updatedAt: Date.now(), providers: {} }));
     const exhausted = await sync();
-    assert.equal(quotaRemainingForModel("antigravity", "gemini-4-argon", exhausted.snapshot), 95);
-    assert.equal(quotaRemainingForModel("agy-acp", "gemini-4-argon", exhausted.snapshot), 95);
+    assert.equal(quotaRemainingForModel("antigravity", "gemini-4-argon", exhausted.snapshot), null);
+    assert.equal(quotaRemainingForModel("agy-acp", "gemini-4-argon", exhausted.snapshot), null);
     assert.equal(exhausted.snapshot.providers.meta?.remainingPercent, 90);
     assert.equal(quotaRemainingForModel("openai", "gpt-6.1-sol", exhausted.snapshot), 65);
     assert.equal(quotaRemainingForModel("openai", "gpt-6-astra", exhausted.snapshot), 0);

@@ -1,9 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join, relative, resolve, isAbsolute } from "node:path";
 import { Type } from "typebox";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
-import { AntigravitySession, antigravityTools, safeDisplay } from "./delegate.ts";
+import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, type ToolPlan, type TurnUsage } from "./delegate.ts";
+import { completedDispatch, pendingNotices, resumeLink } from "./resume.ts";
 
 type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
 const PROVIDER = "agy-acp";
@@ -11,9 +14,23 @@ const API = "antigravity-agent-session";
 const TURN_TOOL = "antigravity_acp_turn";
 const turnParams = Type.Object({ ticket: Type.String() });
 const isAntigravity = (model?: { provider: string; id: string }) => model?.provider === PROVIDER;
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
-const interactiveHost = (ctx: ExtensionContext) => ctx.hasUI && process.env.PI_SUBAGENT !== "1" &&
+// Two supported hosts. The interactive lead: a top-level Pi terminal or Apex chat.
+// A Pi task worker (sync `task` or async task_start): Antigravity is called as a
+// subagent, owns the whole work order, and Pi only supplies tools over MCP.
+const worker = process.env.PI_SUBAGENT === "1";
+const leadHost = (ctx: ExtensionContext) => !worker && ctx.hasUI &&
   (ctx.mode === "tui" || (ctx.mode === "rpc" && process.env.GOOEYPI_MANAGES_ASK_USER === "1"));
+const workerHost = (ctx: ExtensionContext) => worker && !!process.env.PI_SUBAGENT_AGENT && (ctx.mode === "rpc" || ctx.mode === "json");
+const supportedHost = (ctx: ExtensionContext) => leadHost(ctx) || workerHost(ctx);
+const inputSource = (ctx: ExtensionContext) => ctx.mode === "rpc" ? "rpc" : "interactive";
+
+/** The worker's role brief exactly as the parent passed it, before any extension adds private context. */
+function argValue(flag: string) {
+  const index = process.argv.lastIndexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
 
 interface Input {
   model: string;
@@ -21,26 +38,93 @@ interface Input {
   text: string;
   images?: ImageContent[];
 }
+interface SkillRef { name: string; description: string; filePath: string }
+
+function summarizeNames(names: readonly string[]) {
+  const groups = new Map<string, number>();
+  const singles: string[] = [];
+  for (const name of names) {
+    const prefix = name.match(/^(mcp__[^_]+(?:_[^_]+)*?__|computer_use_|browser_|gooeypi_session_|scheduled_task)/)?.[1];
+    if (prefix) groups.set(prefix, (groups.get(prefix) ?? 0) + 1);
+    else singles.push(name);
+  }
+  const text = [...[...groups].map(([prefix, count]) => `${prefix}* (${count})`), ...singles].join(", ");
+  return text.length > 1500 ? `${text.slice(0, 1499)}…` : text;
+}
+
+function bridgeGuide(plan: ToolPlan, options: { modeId: string; skills: SkillRef[]; active: readonly string[] }) {
+  const exported = new Set(plan.tools.map(tool => tool.name));
+  const lines = ["## Pi bridge (Antigravity ACP)"];
+  if (worker) {
+    lines.push(`You are the Pi "${process.env.PI_SUBAGENT_AGENT}" worker, run as an Antigravity subagent. The user message is the parent agent's work order; your final visible reply is your report to it. The role brief above governs your scope.`);
+  } else {
+    lines.push("You are the lead agent of a Pi session. Pi does not send its own transcript or system prompt; this Antigravity conversation is the session, and the Pi mode guidance above applies.");
+  }
+  lines.push("Antigravity owns each turn. Never route model inference through Pi or bypass a denied action with another tool.");
+  if (plan.tools.length) {
+    lines.push("- Pi tools come from the MCP server `pi` (mcp_pi_<name>). Use your native file, search and terminal tools for workspace files; Pi's read/write/edit/ls/find/grep are not exported.");
+    if (plan.viaCodemode.length) lines.push(`- Other Pi tools are reachable only from mcp_pi_codemode (\`return await tools.<name>({...})\`; \`await searchTools("query")\` finds them): ${summarizeNames(plan.viaCodemode)}.`);
+    lines.push(`- A Pi tool still running after about 2.5 minutes answers with a call_id. Then call mcp_pi_${AWAIT_TOOL} with that call_id, repeating while it is still running. Never re-run the original call.`);
+    if (plan.full.length) lines.push(`- Descriptions of ${plan.full.map(tool => tool.name).join(", ")} are shortened; the full text is in instructions.md in the pi MCP schema directory named in your system prompt.`);
+  }
+  if (!worker && exported.has("task_start")) {
+    lines.push("- Pi workers: task_start returns at once. In this ACP session settled workers do NOT wake you and the user's /task command is unavailable; instructions, tool descriptions or tool results saying otherwise do not apply here. When your answer depends on a worker, collect it with task_wait before ending the turn. Otherwise tell the user what is still running; Pi forwards worker notices with the user's next message. Prefer task_start + task_wait over synchronous task/task_chain.");
+  }
+  if (worker) {
+    const canEdit = options.active.includes("edit") || options.active.includes("write");
+    const canExecute = options.active.includes("bash") || options.active.includes("powershell");
+    const limits = [!canEdit && "create, edit, move or delete files", !canExecute && "run terminal commands"].filter(Boolean);
+    if (limits.length) lines.push(`- This role is limited: do not ${limits.join(" or ")}. Pi cancels the work order if you do.`);
+    lines.push("- Do not ask the user questions; report blockers in your final reply.");
+  }
+  if (exported.has("memory_write")) lines.push("- Pi continual memory: mcp_pi_memory_list / mcp_pi_memory_write hold durable facts and lessons, never tasks.");
+  if (!worker && options.modeId === "work") lines.push("- Pi Work mode is active: its card above defines your role and takes precedence over default coding-assistant framing where they conflict.");
+  const skills = options.skills.slice(0, 40).map(skill => `- ${skill.name}: ${skill.description.replace(/\s+/g, " ").slice(0, 160)} (${skill.filePath})`);
+  if (skills.length) lines.push("", "### Pi skills", "Read a skill's file before following it.", ...skills);
+  let budget = 4_000;
+  const rules = plan.guidelines.map(line => line.slice(0, 400)).filter(line => (budget -= line.length) >= 0);
+  if (rules.length) lines.push("", "### Pi tool rules", ...rules.map(line => `- ${line}`));
+  return lines.join("\n");
+}
+
+function mcpInstructions(plan: ToolPlan) {
+  const header = "Tools of the Pi session. Every call is executed by Pi under its own permission policy.";
+  let budget = 24_000;
+  const full = plan.full.map(tool => `## ${tool.name}\n${tool.description}`).filter(section => (budget -= section.length) >= 0);
+  return full.length ? `${header}\n\nFull descriptions of tools whose MCP descriptions are shortened:\n\n${full.join("\n\n")}` : header;
+}
+
+/** Skills Antigravity does not already discover from its own skill directories. */
+function piSkills(skills: readonly { name?: string; description?: string; filePath?: string; disableModelInvocation?: boolean }[] | undefined, cwd: string): SkillRef[] {
+  const native = [join(cwd, ".agents", "skills"), join(homedir(), ".agents", "skills"), join(homedir(), ".gemini", "skills")].map(dir => resolve(dir));
+  const inside = (file: string, dir: string) => { const path = relative(dir, resolve(file)); return !!path && !path.startsWith("..") && !isAbsolute(path); };
+  return (skills ?? []).flatMap(skill => skill.name && skill.description && skill.filePath && !skill.disableModelInvocation && !native.some(dir => inside(skill.filePath!, dir))
+    ? [{ name: skill.name, description: skill.description, filePath: skill.filePath }] : []);
+}
 
 export default function install(pi: ExtensionAPI) {
   let armed = false;
   let input: Input | undefined;
   let pending: (Input & { ticket: string; stamp?: number }) | undefined;
   let dispatch: { ticket: string; prompt: Input; effort?: string } | undefined;
-  let conversation: { key: string; session: AntigravitySession } | undefined;
+  let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string } | undefined;
+  let completed: { ticket: string; answer: string; usage?: TurnUsage; model: string; session: string } | undefined;
+  let modeId = "", modeCard = "";
+  let skills: SkillRef[] = [];
 
-  let completed: { ticket: string; answer: string; model: string; session: string } | undefined;
-  let modeCard = "";
   pi.events.on("pi:antigravity:mode", (payload) => {
-    const mode = payload as { instructions?: unknown } | undefined;
+    const mode = payload as { mode?: unknown; instructions?: unknown } | undefined;
+    modeId = typeof mode?.mode === "string" ? mode.mode : "";
     modeCard = typeof mode?.instructions === "string" ? mode.instructions : "";
   });
   async function discover(signal: AbortSignal) {
     const session = new AntigravitySession(process.cwd(), []);
     try {
-      return (await session.catalog(signal)).map(({ value, name, reasoning, thinkingLevelMap, image }): ProviderChatModelConfig => ({
+      const models = await session.catalog(signal);
+      const contextWindow = session.contextSize ?? 1_048_576;
+      return models.map(({ value, name, reasoning, thinkingLevelMap, image }): ProviderChatModelConfig => ({
         id: value, name: `${name ?? value} (Antigravity ACP)`, reasoning, ...(reasoning ? { thinkingLevelMap } : {}), input: image ? ["text", "image"] : ["text"],
-        contextWindow: 256_000, maxTokens: 65_536, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow, maxTokens: 65_536, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       }));
     } finally { await session.close(); }
   }
@@ -48,7 +132,7 @@ export default function install(pi: ExtensionAPI) {
   async function closeConversation() {
     const current = conversation;
     conversation = undefined;
-    await current?.session.close();
+    try { await current?.session.close(); } finally { current?.link?.close(); }
   }
   function clearTurn() {
     input = pending = dispatch = completed = undefined;
@@ -58,15 +142,21 @@ export default function install(pi: ExtensionAPI) {
     if (active.includes(TURN_TOOL)) pi.setActiveTools(active.filter((name) => name !== TURN_TOOL));
   }
 
+  pi.on("session_start", () => {
+    modeId = modeCard = "";
+    skills = [];
+  });
   pi.on("input", (event, ctx) => {
     if (!ctx.model || !isAntigravity(ctx.model)) return;
     input = undefined;
-    if (!interactiveHost(ctx) || event.source !== (ctx.mode === "rpc" ? "rpc" : "interactive")) {
-      ctx.ui.notify("Use a top-level Pi terminal or Apex chat for Antigravity ACP. Unattended clients cannot approve external agent actions.", "warning");
+    if (!supportedHost(ctx) || event.source !== inputSource(ctx)) {
+      ctx.ui.notify("Antigravity ACP runs only from a top-level Pi terminal, Apex chat, or a Pi task worker.", "warning");
       return { action: "handled" };
     }
     if (event.streamingBehavior) {
-      ctx.ui.notify("Wait for Antigravity to finish, or press Escape to cancel the current turn before sending another prompt.", "warning");
+      ctx.ui.notify(worker
+        ? "This Antigravity worker cannot take steering mid-turn. Send the message with task_send after it settles."
+        : "Wait for Antigravity to finish, or press Escape to cancel the current turn before sending another prompt.", "warning");
       return { action: "handled" };
     }
     input = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: event.text, images: event.images };
@@ -74,7 +164,8 @@ export default function install(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const submitted = input;
     clearTurn();
-    if (!ctx.model || !isAntigravity(ctx.model) || event.messageType !== "user" || submitted?.model !== ctx.model.id || !interactiveHost(ctx)) return;
+    if (!ctx.model || !isAntigravity(ctx.model) || event.messageType !== "user" || submitted?.model !== ctx.model.id || !supportedHost(ctx)) return;
+    skills = piSkills(event.systemPromptOptions?.skills, ctx.cwd);
     pending = { ...submitted, text: event.prompt, images: event.images, ticket: randomUUID() };
     armed = true;
     const active = pi.getActiveTools();
@@ -89,6 +180,13 @@ export default function install(pi: ExtensionAPI) {
       clearTurn();
       await closeConversation();
     }
+  });
+  // Antigravity keeps and compacts its own context; Pi's transcript is never sent to it,
+  // and Pi cannot summarize through this provider.
+  pi.on("session_before_compact", (event, ctx) => {
+    if (!isAntigravity(ctx.model)) return;
+    if (event.reason === "manual") ctx.ui.notify("Antigravity manages its own conversation context; Pi compaction is skipped for Antigravity ACP.", "info");
+    return { cancel: true };
   });
   pi.on("session_tree", closeConversation);
   pi.on("session_shutdown", async () => {
@@ -115,38 +213,60 @@ export default function install(pi: ExtensionAPI) {
       const current = dispatch;
       const result = (text: string, isError = false, checkpoint = false) => ({ content: [{ type: "text" as const, text }], details: { checkpoint }, isError, terminate: true });
       const model = ctx.model;
-      if (!model || !isAntigravity(model) || !interactiveHost(ctx) || !current || current.prompt.model !== model.id || current.prompt.session !== ctx.sessionManager.getSessionId() || ticket !== current.ticket || toolCallId !== ticket) {
+      if (!model || !isAntigravity(model) || !supportedHost(ctx) || !current || current.prompt.model !== model.id || current.prompt.session !== ctx.sessionManager.getSessionId() || ticket !== current.ticket || toolCallId !== ticket) {
         return result("ACP turn did not originate from the selected Antigravity session.", true);
       }
       dispatch = undefined;
       try {
-        const tools = antigravityTools(ctx);
-        const instructions = [modeCard, "Use the connected Pi MCP tools for Pi operations and follow this workspace's Pi mode guidance. Antigravity owns the turn. Never route model inference through the host or bypass a denied action using another tool."].filter(Boolean).join("\n\n");
-        const key = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd, instructions, tools]);
-        if (conversation?.key !== key) {
-          if (conversation) ctx.ui.notify("Pi's instructions or available tools changed. Starting a fresh Antigravity conversation without replaying chat history.", "info");
+        const active = pi.getActiveTools().filter(name => name !== TURN_TOOL);
+        const plan = planTools(ctx, pi.getAllTools(), active);
+        const brief = worker ? [argValue("--system-prompt"), argValue("--append-system-prompt")] : [modeCard];
+        const instructions = [...brief, bridgeGuide(plan, { modeId, skills, active })].filter(Boolean).join("\n\n");
+        const serverInstructions = mcpInstructions(plan);
+        const scope = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
+        const config = hash(JSON.stringify([instructions, plan.tools, serverInstructions]));
+        // Changed instructions or tools reopen the same native conversation (session/resume
+        // applies the new prompt extension and MCP servers); a new Pi thread or cwd starts fresh.
+        if (conversation?.scope !== scope || conversation.config !== config || !conversation.lastTicket || !completedDispatch(ctx.sessionManager, conversation.lastTicket)) {
           await closeConversation();
           signal?.throwIfAborted();
-          conversation = { key, session: new AntigravitySession(ctx.cwd, tools, instructions) };
+          const link = resumeLink(ctx.sessionManager, scope);
+          try { conversation = { scope, config, session: new AntigravitySession(ctx.cwd, plan.tools, instructions, link?.previous, serverInstructions, { worker, active }), link }; }
+          catch (error) { link?.close(); throw error; }
+          if (!worker && !link?.previous && ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "toolUse")) {
+            ctx.ui.notify("Starting a new Antigravity conversation: no compatible native session is linked to this Pi branch. Earlier Pi history is not sent.", "info");
+          }
         }
-        const prompt: (TextContent | ImageContent)[] = [...(current.prompt.text ? [{ type: "text" as const, text: current.prompt.text }] : []), ...(current.prompt.images ?? [])];
+        const forwarded = worker ? [] : pendingNotices(ctx.sessionManager.getBranch());
+        const preface = forwarded.length
+          ? `<pi_notices>\nPi worker notices since your last turn (collect full results with task_wait or task_status):\n${forwarded.join("\n---\n")}\n</pi_notices>\n\n`
+          : "";
+        const text = `${preface}${current.prompt.text}`;
+        const prompt: (TextContent | ImageContent)[] = [...(text ? [{ type: "text" as const, text }] : []), ...(current.prompt.images ?? [])];
         onUpdate?.(result("Waiting for Antigravity…"));
-        const answer = await conversation.session.prompt(model.id, current.effort, prompt, ctx, signal, (text) => onUpdate?.(result(text)));
+        const live = conversation;
+        const answer = await live.session.prompt(model.id, current.effort, prompt, ctx, signal, (update) => onUpdate?.(result(update)), id => {
+          live.link?.bind(id, ticket);
+          live.lastTicket = ticket;
+        });
         if (answer.checkpoint) {
-          await closeConversation();
+          try { await closeConversation(); }
+          catch (error) { return result(`${answer.text}\nACP cleanup: ${error instanceof Error ? error.message : String(error)}`, true, true); }
           return result(answer.text, answer.isError, true);
         }
-        completed = { ticket, answer: answer.text || "Antigravity completed the turn without a text response.", model: model.id, session: current.prompt.session };
+        completed = { ticket, answer: answer.text || "Antigravity completed the turn without a text response.", usage: answer.usage, model: model.id, session: current.prompt.session };
         return { ...result("Antigravity finished its turn."), terminate: false };
       } catch (error) {
-        const failure = await closeConversation().then(() => error, (closeError: unknown) => closeError);
-        return result(failure instanceof Error ? failure.message : String(failure), true);
+        const reason = error instanceof Error ? error.message : String(error);
+        try { await closeConversation(); } catch (cleanup) { return result(`${reason}\nACP cleanup: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, true); }
+        return result(reason, true);
       }
     },
   });
 
   // Pi's picker needs a catalog entry. This local adapter only schedules one client
-  // operation. It never calls a model or forwards Pi's transcript or tool loop.
+  // operation per user turn or worker work order. It never calls a model or forwards
+  // Pi's transcript or tool loop; Antigravity runs the whole turn.
   pi.registerProvider(PROVIDER, {
     name: "Antigravity ACP",
     api: API,
@@ -154,8 +274,9 @@ export default function install(pi: ExtensionAPI) {
     apiKey: "local-acp-dispatch-only",
     models: [],
     async refreshModels({ allowNetwork, signal, stored, publish }) {
-      if (process.env.PI_SUBAGENT === "1") return [];
-      if (!allowNetwork) return (stored?.models ?? []).filter(model => model.api === API && model.provider === PROVIDER && (model.type === "chat" || !model.type)) as ProviderChatModelConfig[];
+      const cached = (stored?.models ?? []).filter(model => model.api === API && model.provider === PROVIDER && (model.type === "chat" || !model.type)) as ProviderChatModelConfig[];
+      // Workers resolve their pinned model from the lead's catalog instead of spawning discovery.
+      if (worker || !allowNetwork) return cached;
       const catalog = await discover(AbortSignal.any([AbortSignal.timeout(12_000), signal]));
       await publish({ persist: { checkedAt: Date.now(), models: catalog.map(model => ({ ...model, api: API, provider: PROVIDER, baseUrl: "acp://local" })) } });
       return catalog;
@@ -169,9 +290,19 @@ export default function install(pi: ExtensionAPI) {
       };
       const prompt = pending;
       const active = isAntigravity(model) && !options?.disableContinuation && !options?.signal?.aborted && !!options?.sessionId;
-      if (active && completed?.session === options!.sessionId && completed?.model === model.id && context.messages.some(m => m.role === "toolResult" && m.toolCallId === completed!.ticket)) {
-        const text = completed.answer;
+      const receipt = completed && context.messages.find(m => m.role === "toolResult" && m.toolName === TURN_TOOL && m.toolCallId === completed!.ticket);
+      if (active && completed?.session === options!.sessionId && completed?.model === model.id && receipt?.role === "toolResult" && (receipt.isError || (receipt.details as { checkpoint?: boolean } | undefined)?.checkpoint)) {
         completed = undefined;
+        output.stopReason = "error";
+        output.errorMessage = receipt.content.filter(part => part.type === "text").map(part => part.text).join("\n") || "Pi rejected the Antigravity turn result.";
+      } else if (active && completed?.session === options!.sessionId && completed?.model === model.id && receipt?.role === "toolResult") {
+        const { answer: text, usage } = completed;
+        completed = undefined;
+        if (usage) {
+          // totalTokens is what Pi's context meter reads: report Antigravity's live context size.
+          output.usage = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite,
+            totalTokens: usage.context ?? usage.total, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+        }
         output.content.push({ type: "text", text });
         stream.push({ type: "start", partial: output });
         stream.push({ type: "text_start", contentIndex: 0, partial: output });
@@ -192,7 +323,7 @@ export default function install(pi: ExtensionAPI) {
         output.stopReason = "aborted";
       } else {
         output.stopReason = "error";
-        output.errorMessage = "Antigravity ACP accepts direct conversation turns only; it is not a Pi inference backend.";
+        output.errorMessage = "Antigravity ACP accepts direct conversation turns and Pi worker work orders only; it is not a Pi inference backend.";
       }
       if (output.stopReason === "error" || output.stopReason === "aborted") stream.push({ type: "error", reason: output.stopReason, error: output });
       else stream.push({ type: "done", reason: output.stopReason === "toolUse" ? "toolUse" : "stop", message: output });

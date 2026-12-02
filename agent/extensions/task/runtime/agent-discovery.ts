@@ -90,11 +90,14 @@ export function modelAttempts(
   );
 }
 
-export function workerModelChain(attempts: Array<string | undefined>, pinned?: string) {
-  const callable = attempts.filter(model => !model?.startsWith("agy-acp/"));
-  const unavailable = pinned?.startsWith("agy-acp/") || (attempts.length && !callable.length);
-  return { attempts: callable, error: unavailable ? "Antigravity ACP is a direct chat session, not a Pi worker backend. Configure a worker model or select a different sidekick with /mode configure." : undefined,
-    notice: attempts[0]?.startsWith("agy-acp/") && callable[0] ? `Antigravity ACP is interactive only; using the configured worker fallback ${callable[0]}.` : undefined };
+/**
+ * Worker transport chain. Every attempt is callable: an `agy-acp/*` worker runs
+ * its whole work order as an Antigravity subagent (the ACP extension owns that
+ * session), so it needs no substitution. Kept as the single seam for future
+ * transport limits; `error`/`notice` stay in the shape callers already handle.
+ */
+export function workerModelChain(attempts: Array<string | undefined>, _pinned?: string): { attempts: Array<string | undefined>; error?: string; notice?: string } {
+  return { attempts: [...attempts] };
 }
 
 export interface HydraSubagentResolution {

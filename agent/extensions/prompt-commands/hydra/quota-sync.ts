@@ -122,20 +122,8 @@ export async function syncQuotaSnapshot(options: {
         }
       } catch { unavailable.push("openai"); }
     })(),
-    (async () => {
-      try {
-        const data = await json("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", auth.antigravity?.access,
-          { project: auth.antigravity?.projectId }, { "User-Agent": "antigravity/cli/1.5.4 (aidev_client; os_type=linux; arch=amd64; cl=1000494485; auth_method=consumer)" });
-        let found = false;
-        for (const [id, value] of Object.entries(data.models ?? {}) as Array<[string, any]>) {
-          const fraction = value.quotaInfo?.remainingFraction;
-          if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
-          models[`antigravity/${id.replace(/-(low|medium|high)$/, "")}`] = observation("google", fraction * 100);
-          found = true;
-        }
-        if (!found) throw new Error("No model quotas");
-      } catch { unavailable.push("google"); }
-    })(),
+    // No Google probe: the Antigravity Terms forbid using Antigravity OAuth tokens outside
+    // the official agy runtime, so Antigravity quota is not read here.
     (async () => {
       try {
         const usage: any = await (options.museUsage ?? museUsage)(timeout);
@@ -166,7 +154,7 @@ export async function syncQuotaSnapshot(options: {
   // Legacy observations keep their original age even as the snapshot itself advances.
   for (const entry of [...Object.values(snapshot.providers), ...Object.values(snapshot.models ?? {})]) entry.remainingObservedAt ??= previous.updatedAt;
   saveQuotaSnapshot(snapshot, path);
-  return { snapshot, note: `native quota sync${unavailable.length ? `; unavailable: ${unavailable.sort().join(", ")} (last-known observations retained)` : ""}; xai uses response health (remaining quota unknown)` };
+  return { snapshot, note: `native quota sync${unavailable.length ? `; unavailable: ${unavailable.sort().join(", ")} (last-known observations retained)` : ""}; xai and google use response health (remaining quota unknown)` };
 }
 
 /** Capture only recognized subscription-window headers, not generic request-rate limits. */
