@@ -12,6 +12,10 @@ const modelConfig = (configs?: AcpConfigOption[]) => configs?.find((option) => o
 const offeredModels = (config?: AcpConfigOption) => (config?.options ?? [])
   .flatMap((option) => "options" in option ? option.options : [option]).filter(({ value }) => typeof value === "string" && value.length > 0);
 const MAX_REPLY = 64_000;
+const MAX_NESTED_RECORDS = 64;
+const MAX_NESTED_TEXT = 4_000;
+const MAX_NESTED_ARGS_BYTES = 2_048;
+const MAX_NESTED_DETAILS_BYTES = 4_096;
 /** agy fails an MCP call after 180s (the ACP mcpServers entry cannot raise it), so hand long calls off before that. */
 export const RELAY_AFTER_MS = 150_000;
 const TURN_LIMIT_MS = 60 * 60_000;
@@ -137,7 +141,102 @@ function bridgeContent(content: readonly unknown[]): BridgeContent[] {
   });
 }
 
+function boundText(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, Math.max(1, limit - 1))}…`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function compactWorkerMeta(value: unknown): Record<string, unknown> | undefined {
+  const worker = asRecord(value);
+  if (!worker) return undefined;
+  const { id, instanceId, lifecycle, generation, sessionFile, model, thinking, killReason, waiting_ui_requests } = worker;
+  return {
+    ...(id !== undefined ? { id } : {}),
+    ...(instanceId !== undefined ? { instanceId } : {}),
+    ...(lifecycle !== undefined ? { lifecycle } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+    ...(sessionFile !== undefined ? { sessionFile } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(thinking !== undefined ? { thinking } : {}),
+    ...(killReason !== undefined ? { killReason } : {}),
+    ...(Array.isArray(waiting_ui_requests) ? { waiting_ui_requests: waiting_ui_requests.slice(0, 1) } : {}),
+  };
+}
+
+export function compactNestedArgs(name: string, args: Record<string, unknown>): Record<string, unknown> {
+  try {
+    const serialized = JSON.stringify(args);
+    if (Buffer.byteLength(serialized, "utf8") <= MAX_NESTED_ARGS_BYTES) return JSON.parse(serialized) as Record<string, unknown>;
+    if ((name === "task" || name.startsWith("task_")) && typeof args.prompt === "string") {
+      const trimmed = { ...args, prompt: boundText(args.prompt, 1_024) };
+      const trimmedJson = JSON.stringify(trimmed);
+      if (Buffer.byteLength(trimmedJson, "utf8") <= MAX_NESTED_ARGS_BYTES) return JSON.parse(trimmedJson) as Record<string, unknown>;
+    }
+    let low = 1, high = MAX_NESTED_ARGS_BYTES;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const size = Buffer.byteLength(JSON.stringify({ summary: boundText(serialized, mid) }), "utf8");
+      if (size <= MAX_NESTED_ARGS_BYTES) low = mid;
+      else high = mid - 1;
+    }
+    return { summary: boundText(serialized, low) };
+  } catch {
+    return {};
+  }
+}
+
+export function compactNestedDetails(name: string, details: unknown): Record<string, unknown> | undefined {
+  const record = asRecord(details);
+  if (!record) return undefined;
+  try {
+    const withinLimit = (candidate: Record<string, unknown>) => {
+      const json = JSON.stringify(candidate);
+      return Buffer.byteLength(json, "utf8") <= MAX_NESTED_DETAILS_BYTES ? JSON.parse(json) as Record<string, unknown> : undefined;
+    };
+    const full = withinLimit(record);
+    if (full) return full;
+    if (name !== "task" && !name.startsWith("task_")) return undefined;
+
+    const worker = compactWorkerMeta(record.worker);
+    if (worker) return withinLimit({ worker });
+    const list = asRecord(record.list);
+    if (name === "task_list" && list && Array.isArray(list.workers)) {
+      const workers: Record<string, unknown>[] = [];
+      const candidate = { list: { includeSettled: list.includeSettled, total: list.total, workers } };
+      let result = withinLimit(candidate);
+      if (!result) return undefined;
+      for (const value of list.workers) {
+        const item = compactWorkerMeta(value);
+        if (!item) continue;
+        workers.push(item);
+        const next = withinLimit(candidate);
+        if (!next) break;
+        result = next;
+      }
+      return result;
+    }
+    const { agent, model, thinking, status, id, generation } = record;
+    const minimal = { agent, model, thinking, status, id, generation };
+    return Object.values(minimal).some(value => value !== undefined) ? withinLimit(minimal) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ---------------------------------------------------------------------------
+
+export interface NestedCallRecord {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  text: string;
+  details?: Record<string, unknown>;
+  isError: boolean;
+  durationMs: number;
+}
 
 interface Turn {
   ctx: ExtensionToolContext;
@@ -150,6 +249,8 @@ interface Turn {
   contextUsed?: number;
   checkpoint?: { text: string; isError: boolean };
   violation?: string;
+  calls: NestedCallRecord[];
+  callSeq: number;
   stop: () => void;
   update: (text: string) => void;
 }
@@ -157,7 +258,7 @@ interface Turn {
 interface Relay { name: string; done: Promise<BridgeToolResult>; settled?: BridgeToolResult }
 
 export interface TurnUsage { input: number; output: number; cacheRead: number; cacheWrite: number; total: number; context?: number; contextSize?: number }
-export interface TurnAnswer { text: string; usage?: TurnUsage; checkpoint?: boolean; isError?: boolean }
+export interface TurnAnswer { text: string; usage?: TurnUsage; checkpoint?: boolean; isError?: boolean; calls?: NestedCallRecord[] }
 /** A Pi worker's role, as granted by its Pi tool allowlist. */
 export interface WorkerRole { worker: boolean; active: readonly string[] }
 
@@ -239,13 +340,29 @@ export class AntigravitySession {
   }
 
   private async execute(turn: Turn, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<BridgeToolResult> {
+    const seq = ++turn.callSeq;
+    const startedAt = Date.now();
     const { result, isError } = await turn.ctx.executeTool(name, args, { signal });
+    const content = bridgeContent(result.content);
+    if (turn.calls.length < MAX_NESTED_RECORDS) {
+      const text = content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+      const details = compactNestedDetails(name, (result as { details?: unknown }).details);
+      turn.calls.push({
+        id: String(seq),
+        name,
+        args: compactNestedArgs(name, args),
+        text: boundText(text, MAX_NESTED_TEXT),
+        ...(details ? { details } : {}),
+        isError,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    }
     if (result.terminate) {
       turn.prompting = false;
       turn.checkpoint = { text: result.content.filter(part => part.type === "text").map(part => part.text).join("\n") || "Pi stopped the turn at a tool checkpoint.", isError };
       turn.stop();
     }
-    return { content: bridgeContent(result.content), isError };
+    return { content, isError };
   }
 
   private relayNotice(id: string, name: string): BridgeToolResult {
@@ -425,7 +542,7 @@ export class AntigravitySession {
     if (this.turn) throw new Error("Antigravity is already answering a prompt.");
     const controller = new AbortController();
     const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(TURN_LIMIT_MS), ...(signal ? [signal] : [])]);
-    const turn: Turn = { ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, stop: () => controller.abort(), update };
+    const turn: Turn = { ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, calls: [], callSeq: 0, stop: () => controller.abort(), update };
     this.turn = turn;
     try {
       runSignal.throwIfAborted();
@@ -440,12 +557,12 @@ export class AntigravitySession {
       if (this.tools.length && !this.bridge.hasHandshake(this.tenant)) throw new Error("Antigravity did not connect to the Pi MCP tools.");
       const pending = [...this.relays.entries()].filter(([, relay]) => !relay.settled).map(([id, relay]) => `${relay.name} (${id})`);
       const note = pending.length ? `\n\n[Pi cancelled unfinished tool calls when the turn ended: ${pending.join(", ")}]` : "";
-      return { text: turn.reply + (turn.truncated ? "\n[Antigravity response truncated]" : "") + note, usage: this.usage(result.usage, turn) };
+      return { text: turn.reply + (turn.truncated ? "\n[Antigravity response truncated]" : "") + note, usage: this.usage(result.usage, turn), calls: turn.calls };
     } catch (error) {
       if (turn.prompting && this.sessionId && process.platform !== "win32") this.peer?.notify("session/cancel", { sessionId: this.sessionId });
       const cancelled = runSignal.aborted;
       if (turn.violation) throw new Error(turn.violation);
-      if (turn.checkpoint !== undefined) return { ...turn.checkpoint, checkpoint: true };
+      if (turn.checkpoint !== undefined) return { ...turn.checkpoint, checkpoint: true, calls: turn.calls };
       if (cancelled) throw new Error("Antigravity turn was cancelled or timed out.");
       if (error instanceof JsonRpcRemoteError) {
         if (error.rpc.code === -32000) throw new Error("Antigravity authentication is required. Sign in with agy using your subscription account.");

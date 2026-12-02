@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
-import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, type ToolPlan, type TurnUsage } from "./delegate.ts";
+import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, type NestedCallRecord, type ToolPlan, type TurnUsage } from "./delegate.ts";
 import { completedDispatch, pendingNotices, resumeLink } from "./resume.ts";
 
 type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
@@ -104,7 +104,8 @@ function piSkills(skills: readonly { name?: string; description?: string; filePa
 
 export default function install(pi: ExtensionAPI) {
   let armed = false;
-  let input: Input | undefined;
+  let input: Pick<Input, "model" | "session"> | undefined;
+  let requeueing: Input[] = [];
   let pending: (Input & { ticket: string; stamp?: number }) | undefined;
   let dispatch: { ticket: string; prompt: Input; effort?: string } | undefined;
   let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string } | undefined;
@@ -145,38 +146,85 @@ export default function install(pi: ExtensionAPI) {
   pi.on("session_start", () => {
     modeId = modeCard = "";
     skills = [];
+    requeueing = [];
   });
   pi.on("input", (event, ctx) => {
     if (!ctx.model || !isAntigravity(ctx.model)) return;
-    input = undefined;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const modelId = ctx.model.id;
+    if (supportedHost(ctx) && event.source === "extension" && event.streamingBehavior !== "steer") {
+      const index = requeueing.findIndex(item => item.session === sessionId && item.model === modelId && item.text === event.text &&
+        (item.images?.length ?? 0) === (event.images?.length ?? 0) &&
+        (item.images ?? []).every((image, i) => image.data === event.images?.[i]?.data && image.mimeType === event.images?.[i]?.mimeType));
+      if (index >= 0) {
+        requeueing.splice(index, 1);
+        if (!event.streamingBehavior) input = { model: modelId, session: sessionId };
+        return;
+      }
+    }
     if (!supportedHost(ctx) || event.source !== inputSource(ctx)) {
       ctx.ui.notify("Antigravity ACP runs only from a top-level Pi terminal, Apex chat, or a Pi task worker.", "warning");
       return { action: "handled" };
     }
-    if (event.streamingBehavior) {
-      ctx.ui.notify(worker
-        ? "This Antigravity worker cannot take steering mid-turn. Send the message with task_send after it settles."
-        : "Wait for Antigravity to finish, or press Escape to cancel the current turn before sending another prompt.", "warning");
+    if (event.streamingBehavior === "followUp") return;
+    if (event.streamingBehavior === "steer") {
+      if (worker) {
+        ctx.ui.notify("This Antigravity worker cannot take steering mid-turn. Send the message with task_send mode=follow_up or after it settles.", "warning");
+        return { action: "handled" };
+      }
+      const content: (TextContent | ImageContent)[] = [
+        ...(event.text ? [{ type: "text" as const, text: event.text }] : []),
+        ...(event.images ?? []),
+      ];
+      ctx.ui.notify("Antigravity runs one turn at a time; queued your message to run as soon as this turn finishes.", "info");
+      requeueing.push({ model: modelId, session: sessionId, text: event.text, images: event.images });
+      pi.sendUserMessage(content.length ? content : event.text, { deliverAs: "followUp", expandPromptTemplates: true });
       return { action: "handled" };
     }
-    input = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: event.text, images: event.images };
+    input = { model: modelId, session: sessionId };
   });
   pi.on("before_agent_start", (event, ctx) => {
     const submitted = input;
     clearTurn();
-    if (!ctx.model || !isAntigravity(ctx.model) || event.messageType !== "user" || submitted?.model !== ctx.model.id || !supportedHost(ctx)) return;
+    if (!ctx.model || !isAntigravity(ctx.model) || event.messageType !== "user" || submitted?.model !== ctx.model.id || submitted.session !== ctx.sessionManager.getSessionId() || !supportedHost(ctx)) return;
     skills = piSkills(event.systemPromptOptions?.skills, ctx.cwd);
-    pending = { ...submitted, text: event.prompt, images: event.images, ticket: randomUUID() };
+    pending = { ...submitted, text: "", ticket: randomUUID() };
     armed = true;
     const active = pi.getActiveTools();
     if (!active.includes(TURN_TOOL)) pi.setActiveTools([...active, TURN_TOOL]);
   });
   pi.on("message_start", ({ message }) => {
-    if (pending && pending.stamp === undefined && message.role === "user") pending.stamp = message.timestamp;
+    if (!pending || message.role !== "user") return;
+    const text = typeof message.content === "string"
+      ? message.content
+      : message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+    const images = Array.isArray(message.content)
+      ? message.content.filter((part): part is ImageContent => part.type === "image")
+      : [];
+    if (pending.stamp === undefined) {
+      pending.stamp = message.timestamp;
+      pending.text = text;
+      pending.images = images.length ? images : undefined;
+    } else {
+      if (text) pending.text = pending.text ? `${pending.text}\n\n${text}` : text;
+      if (images.length) pending.images = [...(pending.images ?? []), ...images];
+      pending.stamp = message.timestamp;
+    }
+  });
+  pi.on("turn_end", (event, ctx) => {
+    if (!armed || !ctx.model || !isAntigravity(ctx.model) || !supportedHost(ctx)) return;
+    if (event.message.role !== "assistant" || pending || dispatch || completed) return;
+    const stopped = event.message.stopReason === "stop";
+    const transportEnded = event.message.stopReason === "toolUse" && event.toolResults.some(result => result.toolName === TURN_TOOL);
+    if (!stopped && !transportEnded) return;
+    // Pi prepares the loadout before delivering queued messages. The ticket carries no
+    // payload until Pi emits a user message, so withdrawn messages cannot leak into it.
+    pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: "", ticket: randomUUID() };
   });
   pi.on("agent_end", clearTurn);
   pi.on("model_select", async (event) => {
     if (!isAntigravity(event.model) && isAntigravity(event.previousModel)) {
+      requeueing = [];
       clearTurn();
       await closeConversation();
     }
@@ -191,10 +239,11 @@ export default function install(pi: ExtensionAPI) {
   pi.on("session_tree", closeConversation);
   pi.on("session_shutdown", async () => {
     input = pending = dispatch = undefined;
+    requeueing = [];
     await closeConversation();
   });
 
-  pi.registerTool<typeof turnParams, { checkpoint: boolean }>({
+  pi.registerTool<typeof turnParams, { checkpoint: boolean; nestedCalls?: NestedCallRecord[] }>({
     name: TURN_TOOL,
     label: "Antigravity ACP",
     description: "Internal transport for one user turn in the selected Antigravity ACP session.",
@@ -211,7 +260,12 @@ export default function install(pi: ExtensionAPI) {
     },
     async execute(toolCallId, { ticket }, signal, onUpdate, ctx) {
       const current = dispatch;
-      const result = (text: string, isError = false, checkpoint = false) => ({ content: [{ type: "text" as const, text }], details: { checkpoint }, isError, terminate: true });
+      const result = (text: string, isError = false, checkpoint = false, nestedCalls?: NestedCallRecord[]) => ({
+        content: [{ type: "text" as const, text }],
+        details: { checkpoint, ...(nestedCalls?.length ? { nestedCalls } : {}) },
+        isError,
+        terminate: true,
+      });
       const model = ctx.model;
       if (!model || !isAntigravity(model) || !supportedHost(ctx) || !current || current.prompt.model !== model.id || current.prompt.session !== ctx.sessionManager.getSessionId() || ticket !== current.ticket || toolCallId !== ticket) {
         return result("ACP turn did not originate from the selected Antigravity session.", true);
@@ -249,13 +303,14 @@ export default function install(pi: ExtensionAPI) {
           live.link?.bind(id, ticket);
           live.lastTicket = ticket;
         });
+        const nestedCalls = (answer.calls ?? []).map(call => ({ ...call, id: `${ticket}/${call.id}` }));
         if (answer.checkpoint) {
           try { await closeConversation(); }
-          catch (error) { return result(`${answer.text}\nACP cleanup: ${error instanceof Error ? error.message : String(error)}`, true, true); }
-          return result(answer.text, answer.isError, true);
+          catch (error) { return result(`${answer.text}\nACP cleanup: ${error instanceof Error ? error.message : String(error)}`, true, true, nestedCalls); }
+          return result(answer.text, answer.isError, true, nestedCalls);
         }
         completed = { ticket, answer: answer.text || "Antigravity completed the turn without a text response.", usage: answer.usage, model: model.id, session: current.prompt.session };
-        return { ...result("Antigravity finished its turn."), terminate: false };
+        return { ...result("Antigravity finished its turn.", false, false, nestedCalls), terminate: false };
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         try { await closeConversation(); } catch (cleanup) { return result(`${reason}\nACP cleanup: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, true); }
@@ -308,7 +363,7 @@ export default function install(pi: ExtensionAPI) {
         stream.push({ type: "text_start", contentIndex: 0, partial: output });
         stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
         stream.push({ type: "text_end", contentIndex: 0, content: text, partial: output });
-      } else if (active && prompt?.model === model.id && prompt.session === options!.sessionId && context.messages.some(m => m.role === "user" && m.timestamp === prompt.stamp)) {
+      } else if (active && prompt?.stamp !== undefined && prompt.model === model.id && prompt.session === options!.sessionId && context.messages.some(m => m.role === "user" && m.timestamp === prompt.stamp)) {
         if (getCurrentTools(context.messages)?.some(tool => tool.name === TURN_TOOL && tool.description === `Client dispatch ${prompt.ticket}`)) {
           pending = undefined;
           const ticket = prompt.ticket;

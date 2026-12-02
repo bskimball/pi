@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { DefaultResourceLoader, initTheme, SessionManager, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { completedDispatch, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
-import { AntigravitySession, compactTool, deniedKind, planTools } from "../antigravity-native/delegate.ts";
+import { AntigravitySession, compactNestedArgs, compactNestedDetails, compactTool, deniedKind, planTools } from "../antigravity-native/delegate.ts";
+import installAntigravity from "../antigravity-native/index.ts";
 
 const exposure = (name: string, value: string) => ({ name, exposure: value });
 const fakeTool = (name: string, description = `${name} tool.`, parameters: Record<string, unknown> = { type: "object", properties: {} }) =>
@@ -183,4 +184,183 @@ test("ACP turn transport is not a general delegation tool and cannot run with a 
   } finally {
     if (original === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = original;
   }
+});
+
+test("mid-turn follow-ups use Pi's delivered payload after a checkpoint and after a normal reply", async (t) => {
+  const originalSubagent = process.env.PI_SUBAGENT;
+  const originalApex = process.env.GOOEYPI_MANAGES_ASK_USER;
+  delete process.env.PI_SUBAGENT;
+  process.env.GOOEYPI_MANAGES_ASK_USER = "1";
+  try {
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    let activeTools = ["bash"];
+    let registeredTool: any;
+    let registeredProvider: any;
+    const sentUserMessages: Array<{ content: unknown; options: unknown }> = [];
+    const notices: string[] = [];
+    let nativeTurns = 0;
+    const native = t.mock.method(AntigravitySession.prototype, "prompt", async (..._args: Parameters<AntigravitySession["prompt"]>) =>
+      ++nativeTurns === 1 ? { text: "Paused", checkpoint: true } : { text: "Done" });
+
+    const api = {
+      events: { on() {} },
+      on(name: string, fn: (...args: any[]) => any) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+      registerTool(def: any) { registeredTool = def; },
+      registerProvider(_name: string, cfg: any) { registeredProvider = cfg; },
+      getActiveTools: () => [...activeTools],
+      setActiveTools: (names: string[]) => { activeTools = [...names]; },
+      getAllTools: () => [],
+      sendUserMessage(content: unknown, options: unknown) {
+        sentUserMessages.push({ content, options });
+        const text = typeof content === "string"
+          ? content
+          : (content as Array<{ type: string; text?: string }>).filter(p => p.type === "text").map(p => p.text ?? "").join("\n");
+        for (const fn of handlers.get("input") ?? []) {
+          fn({ text, source: "extension", streamingBehavior: "followUp" }, ctx);
+        }
+      },
+    } as any;
+
+    const ctx = {
+      mode: "rpc",
+      hasUI: true,
+      cwd: process.cwd(),
+      model: { provider: "agy-acp", id: "gemini-4-neon", api: "antigravity-agent-session", reasoning: true },
+      tools: [],
+      sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => undefined, getBranch: () => [] },
+      ui: { notify: (msg: string) => notices.push(msg) },
+    } as any;
+
+    installAntigravity(api);
+    const emit = (name: string, event: any) => {
+      let result: any;
+      for (const fn of handlers.get(name) ?? []) result = fn(event, ctx);
+      return result;
+    };
+
+    // Unrelated extension input is still blocked.
+    assert.deepEqual(emit("input", { text: "jev advisory", source: "extension" }), { action: "handled" });
+
+    // Start turn 1 via RPC.
+    assert.equal(emit("input", { text: "first prompt", source: "rpc" }), undefined);
+    emit("before_agent_start", { messageType: "user", prompt: "first prompt", systemPromptOptions: {} });
+    emit("message_start", { message: { role: "user", content: [{ type: "text", text: "first prompt" }], timestamp: 100 } });
+    const firstLoadout = registeredTool.prepareLoadout();
+    const firstDesc = firstLoadout.descriptions.antigravity_acp_turn as string;
+    assert.match(firstDesc, /^Client dispatch /);
+
+    // Pi may clear an earlier queued message before delivering a replacement.
+    const withdrawnImage = { type: "image", data: "d2l0aGRyYXdu", mimeType: "image/png" };
+    assert.equal(emit("input", { text: "withdrawn", images: [withdrawnImage], source: "rpc", streamingBehavior: "followUp" }), undefined);
+    assert.equal(emit("input", { text: "replacement", source: "rpc", streamingBehavior: "followUp" }), undefined);
+    const stream1 = registeredProvider.streamSimple(ctx.model, {
+      messages: [
+        { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: firstDesc, parameters: { type: "object" } }] },
+        { role: "user", content: [{ type: "text", text: "first prompt" }], timestamp: 100 },
+      ],
+    }, { sessionId: "sess-1" });
+    const msg1 = await stream1.result();
+    assert.equal(msg1.stopReason, "toolUse");
+    const ticket1 = msg1.content[0].id as string;
+
+    const firstResult = await registeredTool.execute(ticket1, { ticket: ticket1 }, undefined, undefined, ctx);
+    assert.equal(firstResult.details.checkpoint, true);
+    assert.equal(firstResult.terminate, true);
+    emit("turn_end", { message: msg1, toolResults: [{ ...firstResult, role: "toolResult", toolName: "antigravity_acp_turn", toolCallId: ticket1 }] });
+    const secondLoadout = registeredTool.prepareLoadout();
+    assert.equal(secondLoadout.hiddenDeclarations, undefined);
+    const secondDesc = secondLoadout.descriptions.antigravity_acp_turn as string;
+    assert.match(secondDesc, /^Client dispatch /);
+    assert.notEqual(secondDesc, firstDesc);
+
+    emit("message_start", { message: { role: "user", content: [{ type: "text", text: "replacement" }], timestamp: 200 } });
+    const stream2 = registeredProvider.streamSimple(ctx.model, {
+      messages: [
+        { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: secondDesc, parameters: { type: "object" } }] },
+        { role: "user", content: [{ type: "text", text: "replacement" }], timestamp: 200 },
+      ],
+    }, { sessionId: "sess-1" });
+    const msg2 = await stream2.result();
+    assert.equal(msg2.stopReason, "toolUse");
+    const ticket2 = msg2.content[0].id as string;
+
+    assert.deepEqual(emit("input", { text: "steered follow-up", source: "rpc", streamingBehavior: "steer" }), { action: "handled" });
+    assert.equal(sentUserMessages.length, 1);
+    assert.deepEqual(sentUserMessages[0]!.options, { deliverAs: "followUp", expandPromptTemplates: true });
+    assert.ok(notices.some(n => n.includes("queued your message")));
+
+    const secondResult = await registeredTool.execute(ticket2, { ticket: ticket2 }, undefined, undefined, ctx);
+    assert.deepEqual(native.mock.calls[1]!.arguments[2], [{ type: "text", text: "replacement" }]);
+    assert.equal(secondResult.terminate, false);
+    const receipt = { ...secondResult, role: "toolResult", toolName: "antigravity_acp_turn", toolCallId: ticket2 };
+    emit("turn_end", { message: msg2, toolResults: [receipt] });
+    assert.deepEqual(registeredTool.prepareLoadout().hiddenDeclarations, ["antigravity_acp_turn"]);
+    const reply = await registeredProvider.streamSimple(ctx.model, { messages: [receipt] }, { sessionId: "sess-1" }).result();
+    assert.equal(reply.stopReason, "stop");
+    emit("turn_end", { message: reply, toolResults: [] });
+    const thirdDesc = registeredTool.prepareLoadout().descriptions.antigravity_acp_turn as string;
+    assert.notEqual(thirdDesc, secondDesc);
+    const system = { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: thirdDesc, parameters: { type: "object" } }] };
+    const stale = await registeredProvider.streamSimple(ctx.model, { messages: [system] }, { sessionId: "sess-1" }).result();
+    assert.equal(stale.stopReason, "error", "A prepared ticket cannot dispatch without a delivered user message");
+    const user = { role: "user", content: [{ type: "text", text: "steered follow-up" }], timestamp: 300 };
+    emit("message_start", { message: user });
+    const third = await registeredProvider.streamSimple(ctx.model, { messages: [system, user] }, { sessionId: "sess-1" }).result();
+    assert.equal(third.stopReason, "toolUse");
+    const ticket3 = third.content[0].id as string;
+    await registeredTool.execute(ticket3, { ticket: ticket3 }, undefined, undefined, ctx);
+    assert.deepEqual(native.mock.calls[2]!.arguments[2], [{ type: "text", text: "steered follow-up" }]);
+    await emit("session_shutdown", {});
+  } finally {
+    if (originalSubagent === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = originalSubagent;
+    if (originalApex === undefined) delete process.env.GOOEYPI_MANAGES_ASK_USER; else process.env.GOOEYPI_MANAGES_ASK_USER = originalApex;
+  }
+});
+
+test("nested Pi tool calls preserve bounded args and compact task worker details", () => {
+  const longPrompt = "Inspect every module. ".repeat(150);
+  const args = compactNestedArgs("task_start", { agent: "oracle", model: "openai/gpt-6.2-astra", thinking: "xhigh", prompt: longPrompt });
+  assert.equal(args.agent, "oracle");
+  assert.equal(args.model, "openai/gpt-6.2-astra");
+  assert.ok(typeof args.prompt === "string" && args.prompt.length <= 1_024);
+
+  const bigDetails = {
+    worker: {
+      id: "task_2",
+      instanceId: "inst-1",
+      lifecycle: "settled",
+      generation: 1,
+      sessionFile: "C:/tmp/worker.jsonl",
+      model: "openai/gpt-6.2-astra",
+      thinking: "xhigh",
+      hugeBlob: "x".repeat(6_000),
+    },
+  };
+  const compact = compactNestedDetails("task_start", bigDetails);
+  assert.deepEqual(compact, {
+    worker: {
+      id: "task_2",
+      instanceId: "inst-1",
+      lifecycle: "settled",
+      generation: 1,
+      sessionFile: "C:/tmp/worker.jsonl",
+      model: "openai/gpt-6.2-astra",
+      thinking: "xhigh",
+    },
+  });
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  const summary = compactNestedArgs("bash", { command: '"\\界'.repeat(2_500) });
+  assert.ok(typeof summary.summary === "string" && bytes(summary) <= 2_048);
+  const workers = Array.from({ length: 100 }, (_, i) => ({ ...bigDetails.worker, id: `task_${i}`, killReason: "界".repeat(40) }));
+  const listDetails = compactNestedDetails("task_list", { list: { total: workers.length, workers } });
+  assert.ok(listDetails && bytes(listDetails) <= 4_096);
+  const list = listDetails.list as { total: number; workers: Array<{ id: string }> };
+  assert.equal(list.total, workers.length);
+  assert.equal(list.workers[0]?.id, "task_0");
+  assert.ok(list.workers.length < list.total);
+  assert.equal(compactNestedDetails("task_wait", { worker: { id: "x".repeat(5_000) } }), undefined);
 });

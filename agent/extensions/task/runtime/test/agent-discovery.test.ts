@@ -329,6 +329,20 @@ describe("explicit thinking validation", () => {
     assert.match(validateThinkingForAttempts("high", ["p/missing"], registry) ?? "", /Cannot verify/);
     assert.equal(validateThinkingForAttempts(undefined, ["p/missing"], registry), undefined);
   });
+
+  it("prefers exact provider/model over gateway model ids containing a slash", () => {
+    const registry = {
+      getAll: () => [
+        { provider: "openai", id: "gpt-6.2-astra", reasoning: true, thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" } },
+        { provider: "openrouter", id: "openai/gpt-6.2-astra", reasoning: true, thinkingLevelMap: { off: null, xhigh: "xhigh" } },
+        { provider: "vercel-ai-gateway", id: "openai/gpt-6.2-astra", reasoning: true, thinkingLevelMap: { off: null, xhigh: "xhigh" } },
+        { provider: "github-copilot", id: "gpt-6.2-astra", reasoning: true, thinkingLevelMap: { off: null, xhigh: "xhigh" } },
+      ],
+    } as unknown as Parameters<typeof validateThinkingForAttempts>[2];
+    assert.equal(validateThinkingForAttempts("xhigh", ["openai/gpt-6.2-astra"], registry), undefined);
+    assert.equal(validateThinkingForAttempts("xhigh", ["openrouter/openai/gpt-6.2-astra"], registry), undefined);
+    assert.match(validateThinkingForAttempts("xhigh", ["gpt-6.2-astra"], registry) ?? "", /Cannot verify/);
+  });
 });
 
 

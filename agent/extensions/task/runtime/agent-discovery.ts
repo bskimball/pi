@@ -24,7 +24,12 @@ export function validateThinkingForAttempts(level: string | undefined, attempts:
   if (!level) return undefined;
   const models = registry.getAll();
   for (const attempt of attempts) {
-    const matches = attempt ? models.filter((model) => attempt === model.id || attempt === `${model.provider}/${model.id}`) : [];
+    const qualified = attempt ? models.filter((model) => `${model.provider}/${model.id}` === attempt) : [];
+    const matches = qualified.length > 0
+      ? qualified
+      : attempt
+        ? models.filter((model) => model.id === attempt)
+        : [];
     if (matches.length !== 1) return `Cannot verify thinking level "${level}" for model "${attempt ?? "default"}"; specify an unambiguous configured model.`;
     const supported = getSupportedThinkingLevels(matches[0]);
     if (!supported.includes(level as (typeof supported)[number])) return `Model "${attempt}" does not support thinking level "${level}". Supported: ${supported.join(", ")}.`;
