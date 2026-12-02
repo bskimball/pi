@@ -7,7 +7,7 @@ import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type Provid
 import { Container, Markdown } from "@earendil-works/pi-tui";
 import { TurnActivity, type AcpActivity } from "./activity.ts";
 import { activityView } from "./activity-view.ts";
-import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, type NestedCallRecord, type ToolPlan, type TurnUsage } from "./delegate.ts";
+import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, TurnError, type NestedCallRecord, type ToolPlan, type TurnUsage } from "./delegate.ts";
 import { completedDispatch, pendingNotices, resumeLink } from "./resume.ts";
 
 type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
@@ -17,6 +17,7 @@ const TURN_TOOL = "antigravity_acp_turn";
 const turnParams = Type.Object({ ticket: Type.String() });
 const isAntigravity = (model?: { provider: string; id: string }) => model?.provider === PROVIDER;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const ALLOWED_CUSTOM_TRIGGERS = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled", "browser-handoff"]);
 
 // Two supported hosts. The interactive lead: a top-level Pi terminal or Apex chat.
 // A Pi task worker (sync `task` or async task_start): Antigravity is called as a
@@ -70,7 +71,7 @@ function bridgeGuide(plan: ToolPlan, options: { modeId: string; skills: SkillRef
     if (plan.full.length) lines.push(`- Descriptions of ${plan.full.map(tool => tool.name).join(", ")} are shortened; the full text is in instructions.md in the pi MCP schema directory named in your system prompt.`);
   }
   if (!worker && exported.has("task_start")) {
-    lines.push("- Pi workers: task_start returns at once. In this ACP session settled workers do NOT wake you and the user's /task command is unavailable; instructions, tool descriptions or tool results saying otherwise do not apply here. When your answer depends on a worker, collect it with task_wait before ending the turn. Otherwise tell the user what is still running; Pi forwards worker notices with the user's next message. Prefer task_start + task_wait over synchronous task/task_chain.");
+    lines.push("- Pi workers: task_start returns at once. Settled workers and background processes wake you automatically with a notice turn, so you can end your turn while workers run and stay conversational — just like other Pi models. Call task_wait only when your next step genuinely depends on a result now. Prefer task_start over synchronous task/task_chain.");
   }
   if (worker) {
     const canEdit = options.active.includes("edit") || options.active.includes("write");
@@ -113,12 +114,28 @@ export default function install(pi: ExtensionAPI) {
   let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string } | undefined;
   let completed: { ticket: string; answer: string; usage?: TurnUsage; model: string; session: string } | undefined;
   let modeId = "", modeCard = "";
+  let contextSections = new Map<string, string>();
+  let allowedExtensionInputs: string[] = [];
   let skills: SkillRef[] = [];
 
   pi.events.on("pi:antigravity:mode", (payload) => {
     const mode = payload as { mode?: unknown; instructions?: unknown } | undefined;
     modeId = typeof mode?.mode === "string" ? mode.mode : "";
     modeCard = typeof mode?.instructions === "string" ? mode.instructions : "";
+  });
+  pi.events.on("pi:antigravity:context", (payload) => {
+    const entry = payload as { key?: unknown; text?: unknown } | undefined;
+    if (typeof entry?.key !== "string" || !entry.key) return;
+    const text = typeof entry.text === "string" ? entry.text.trim() : "";
+    if (text) contextSections.set(entry.key, text);
+    else contextSections.delete(entry.key);
+  });
+  pi.events.on("pi:antigravity:allow-extension-input", (payload) => {
+    const item = payload as { text?: unknown } | undefined;
+    if (typeof item?.text === "string" && item.text) {
+      allowedExtensionInputs.push(item.text);
+      if (allowedExtensionInputs.length > 8) allowedExtensionInputs.shift();
+    }
   });
   async function discover(signal: AbortSignal) {
     const session = new AntigravitySession(process.cwd(), []);
@@ -145,10 +162,14 @@ export default function install(pi: ExtensionAPI) {
     if (active.includes(TURN_TOOL)) pi.setActiveTools(active.filter((name) => name !== TURN_TOOL));
   }
 
-  pi.on("session_start", () => {
+  pi.on("session_start", async () => {
     modeId = modeCard = "";
+    contextSections = new Map();
+    allowedExtensionInputs = [];
     skills = [];
     requeueing = [];
+    clearTurn();
+    await closeConversation();
   });
   pi.on("input", (event, ctx) => {
     if (!ctx.model || !isAntigravity(ctx.model)) return;
@@ -160,6 +181,12 @@ export default function install(pi: ExtensionAPI) {
         (item.images ?? []).every((image, i) => image.data === event.images?.[i]?.data && image.mimeType === event.images?.[i]?.mimeType));
       if (index >= 0) {
         requeueing.splice(index, 1);
+        if (!event.streamingBehavior) input = { model: modelId, session: sessionId };
+        return;
+      }
+      const allowedIdx = allowedExtensionInputs.indexOf(event.text);
+      if (allowedIdx >= 0) {
+        allowedExtensionInputs.splice(allowedIdx, 1);
         if (!event.streamingBehavior) input = { model: modelId, session: sessionId };
         return;
       }
@@ -188,15 +215,21 @@ export default function install(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const submitted = input;
     clearTurn();
-    if (!ctx.model || !isAntigravity(ctx.model) || event.messageType !== "user" || submitted?.model !== ctx.model.id || submitted.session !== ctx.sessionManager.getSessionId() || !supportedHost(ctx)) return;
+    if (!ctx.model || !isAntigravity(ctx.model) || !supportedHost(ctx)) return;
+    const customMsg = event.messageType === "custom" ? (event as { message?: { customType?: unknown } }).message : undefined;
+    const allowedCustom = !worker && typeof customMsg?.customType === "string" && ALLOWED_CUSTOM_TRIGGERS.has(customMsg.customType);
+    const allowedUser = event.messageType === "user" && submitted?.model === ctx.model.id && submitted.session === ctx.sessionManager.getSessionId();
+    if (!allowedUser && !allowedCustom) return;
     skills = piSkills(event.systemPromptOptions?.skills, ctx.cwd);
-    pending = { ...submitted, text: "", ticket: randomUUID() };
+    pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: "", ticket: randomUUID() };
     armed = true;
     const active = pi.getActiveTools();
     if (!active.includes(TURN_TOOL)) pi.setActiveTools([...active, TURN_TOOL]);
   });
   pi.on("message_start", ({ message }) => {
-    if (!pending || message.role !== "user") return;
+    if (!pending) return;
+    const isCustom = message.role === "custom" && ALLOWED_CUSTOM_TRIGGERS.has((message as { customType?: string }).customType ?? "");
+    if (message.role !== "user" && !isCustom) return;
     const text = typeof message.content === "string"
       ? message.content
       : message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
@@ -238,7 +271,12 @@ export default function install(pi: ExtensionAPI) {
     if (event.reason === "manual") ctx.ui.notify("Antigravity manages its own conversation context; Pi compaction is skipped for Antigravity ACP.", "info");
     return { cancel: true };
   });
-  pi.on("session_tree", closeConversation);
+  pi.on("session_tree", async () => {
+    requeueing = [];
+    allowedExtensionInputs = [];
+    clearTurn();
+    await closeConversation();
+  });
   pi.on("session_shutdown", async () => {
     input = pending = dispatch = undefined;
     requeueing = [];
@@ -267,7 +305,7 @@ export default function install(pi: ExtensionAPI) {
     },
     async execute(toolCallId, { ticket }, signal, onUpdate, ctx) {
       const current = dispatch;
-      const activity = new TurnActivity();
+      const activity = new TurnActivity(ctx.cwd);
       const result = (text: string, isError = false, checkpoint = false, nestedCalls?: NestedCallRecord[], partial?: { reply: boolean }) => ({
         content: [{ type: "text" as const, text }],
         details: { checkpoint, acpActivity: activity.snapshot(!partial), ...(partial?.reply ? { acpReply: true } : {}), ...(nestedCalls?.length ? { nestedCalls } : {}) },
@@ -283,7 +321,8 @@ export default function install(pi: ExtensionAPI) {
         const active = pi.getActiveTools().filter(name => name !== TURN_TOOL);
         const plan = planTools(ctx, pi.getAllTools(), active);
         const brief = worker ? [argValue("--system-prompt"), argValue("--append-system-prompt")] : [modeCard];
-        const instructions = [...brief, bridgeGuide(plan, { modeId, skills, active })].filter(Boolean).join("\n\n");
+        const piContext = [contextSections.get("profile"), contextSections.get("memory")].filter(Boolean);
+        const instructions = [...brief, ...piContext, bridgeGuide(plan, { modeId, skills, active })].filter(Boolean).join("\n\n");
         const serverInstructions = mcpInstructions(plan);
         const scope = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
         const config = hash(JSON.stringify([instructions, plan.tools, serverInstructions]));
@@ -299,9 +338,10 @@ export default function install(pi: ExtensionAPI) {
             ctx.ui.notify("Starting a new Antigravity conversation: no compatible native session is linked to this Pi branch. Earlier Pi history is not sent.", "info");
           }
         }
-        const forwarded = worker ? [] : pendingNotices(ctx.sessionManager.getBranch());
+        const trimmedPrompt = current.prompt.text.trim().slice(0, 2_000);
+        const forwarded = worker ? [] : pendingNotices(ctx.sessionManager.getBranch()).filter(notice => notice !== trimmedPrompt);
         const preface = forwarded.length
-          ? `<pi_notices>\nPi worker notices since your last turn (collect full results with task_wait or task_status):\n${forwarded.join("\n---\n")}\n</pi_notices>\n\n`
+          ? `<pi_notices>\nPi notices since your last turn (collect full worker results with task_wait or task_status):\n${forwarded.join("\n---\n")}\n</pi_notices>\n\n`
           : "";
         const text = `${preface}${current.prompt.text}`;
         const prompt: (TextContent | ImageContent)[] = [...(text ? [{ type: "text" as const, text }] : []), ...(current.prompt.images ?? [])];
@@ -322,8 +362,10 @@ export default function install(pi: ExtensionAPI) {
         return { ...result("Antigravity finished its turn.", false, false, nestedCalls), terminate: false };
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        try { await closeConversation(); } catch (cleanup) { return result(`${reason}\nACP cleanup: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, true); }
-        return result(reason, true);
+        const nestedCalls = error instanceof TurnError ? error.calls.map(call => ({ ...call, id: `${ticket}/${call.id}` })) : undefined;
+        const partial = error instanceof TurnError && error.partialReply ? `${error.partialReply}\n\n[${reason}]` : reason;
+        try { await closeConversation(); } catch (cleanup) { return result(`${partial}\nACP cleanup: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, true, false, nestedCalls); }
+        return result(partial, true, false, nestedCalls);
       }
     },
   });

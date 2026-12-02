@@ -25,9 +25,9 @@ Opening `/model` refreshes the catalog. Pi lists the model families offered by y
 
 ## What Antigravity receives
 
-- **Prompt:** the current user message (or a worker's work order) and its images. Pi does not send its transcript, assembled system prompt, `SYSTEM.md`, user profile, or continual-memory overview.
-- **Instructions:** sent through Antigravity's advertised additive prompt extension. For the lead: the active Pi mode card. For a worker: its role brief and handoff rules, exactly as Pi passed them on the command line. Both are followed by a short Pi bridge guide. The guide covers tool naming, how to continue long Pi calls, how workers report back, the role's limits, the Pi skills Antigravity does not already discover (with their file paths), and the exported tools' Pi usage rules.
-- **Worker notices:** when background workers settle or need supervision between turns, the next lead prompt starts with a `<pi_notices>` block. Settled workers do not wake an Antigravity lead on their own.
+- **Prompt:** the current user message (or a worker's work order) and its images. Pi does not send its transcript or assembled `SYSTEM.md`.
+- **Instructions:** sent through Antigravity's advertised additive prompt extension. For the lead: the active Pi mode card (including `/mode work` tool guidance), private user context (`USER_PROFILE.local.md`), and continual-memory overview (outside `/mode pi`). For a worker: its role brief, handoff rules, and inherited project memory brief. Both are followed by a short Pi bridge guide covering tool naming, continuing long Pi calls, worker wakeups, role limits, Pi skills Antigravity does not already discover, and exported tools' Pi usage rules.
+- **Worker and background notices:** when background workers or background processes settle while idle, Pi wakes Antigravity automatically with a notice turn (matching other Pi models). Notices that arrive while busy are forwarded in a `<pi_notices>` block on the next lead turn.
 - **Workspace context:** Antigravity loads its own rules, skills, and `AGENTS.md` from the working directory.
 
 ## Tools
@@ -52,7 +52,7 @@ Once settled, a worker accepts a new work order through `task_send` with `prompt
 - **Tool activity:** the terminal shows native ACP actions (for example, a file read) and bridged Pi tools as they start and finish. Running, failed, and interrupted calls are distinguished. The collapsed terminal view shows the latest eight actions; expand it for up to 64. Apex Desktop uses its ordinary tool rows for the native actions and Pi's real execution events for bridged tools. The internal dispatch ticket is not a user-facing tool. Saved turns retain bounded action summaries, not native file contents or private reasoning. Sessions recorded before this change have no native action history to restore.
 - **While busy:** follow-up messages queue natively and run as the next Antigravity turn as soon as the current one finishes; mid-turn steer messages in a lead chat are queued as follow-ups rather than dropped. Jev advisories, `/task` steering, automatic summaries, and cache warming never start an Antigravity turn. Hydra does not route to this provider automatically.
 
-Cancelling aborts in-flight nested calls and closes the MCP endpoint and ACP session. A Pi background worker already started stays under Pi's normal `task_abort`/`task_close` lifecycle.
+- **Timeouts & cancel:** turns use an inactivity watchdog (paused while any Pi tool is running) rather than a fixed wall-clock cap, so long active multi-worker turns complete normally. Cancelling preserves partial streamed text and recorded nested Pi tool calls, aborts in-flight nested calls, and closes the MCP endpoint and ACP session. A Pi background worker already started stays under Pi's normal `task_abort`/`task_close` lifecycle.
 
 ## Terms of service
 

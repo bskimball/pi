@@ -30,9 +30,15 @@ export function applyUserProfileToSystemPrompt(
 }
 
 export default function (pi: ExtensionAPI): void {
-  pi.on("before_agent_start", async (event) => {
-    if (process.env.PI_BEHAVIOR_MODE === "pi") return undefined;
+  pi.on("before_agent_start", async (event, ctx) => {
+    const isAgy = ctx?.model?.provider === "agy-acp";
+    if (process.env.PI_BEHAVIOR_MODE === "pi") {
+      if (isAgy) pi.events.emit("pi:antigravity:context", { key: "profile", text: "" });
+      return undefined;
+    }
     const profile = loadUserProfile(getAgentDir());
+    const section = process.env.PI_SUBAGENT !== "1" && profile ? `# Private user context\n\n${profile}` : "";
+    if (isAgy) pi.events.emit("pi:antigravity:context", { key: "profile", text: section });
     const append = applyUserProfileToSystemPrompt(event.systemPromptOptions.appendSystemPrompt, profile);
     if (append) event.systemPromptOptions.appendSystemPrompt = append;
   });

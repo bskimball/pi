@@ -380,6 +380,17 @@ function asDetails(result: any): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** Result header shared by tool receipts and summary-only ACP activity. */
+export function resultHeader(theme: ReceiptTheme, width: number, status: "running" | "failed" | "completed", title: string, argFor: (budget: number) => string, tail = "", elapsed = ""): string {
+  const color = status === "running" ? "warning" : status === "failed" ? "error" : "success";
+  const lead = `${theme.fg(color, TREE.header)} ${theme.fg("toolTitle", title)}`;
+  const reserved = safeVisibleWidth(lead) + (tail ? safeVisibleWidth(tail) + 1 : 0) + (elapsed ? safeVisibleWidth(elapsed) + 2 : 0) + 1;
+  const budget = Math.max(8, width - reserved);
+  const arg = safeTruncateToWidth(argFor(budget), budget);
+  const left = [lead, arg ? theme.fg("muted", arg) : "", tail].filter(Boolean).join(" ");
+  return elapsed ? fitLine(left, elapsed, width) : left;
+}
+
 /** Build `renderCall`/`renderResult` for one tool receipt family. */
 export function toolRenderers<TArgs>(spec: ToolSpec<TArgs>) {
   const scrub = spec.scrub ?? ((text: string) => text);
@@ -466,11 +477,7 @@ export function toolRenderers<TArgs>(spec: ToolSpec<TArgs>) {
       const runningNow = options.isPartial && !context.isError;
       if (!runningNow) context.state.endedAt ??= Date.now();
 
-      const glyph = runningNow
-        ? theme.fg("warning", TREE.header)
-        : context.isError
-          ? theme.fg("error", TREE.header)
-          : theme.fg("success", TREE.header);
+      const status = runningNow ? "running" : context.isError ? "failed" : "completed";
       const elapsed = context.state.startedAt
         ? theme.fg(
             "dim",
@@ -518,7 +525,6 @@ export function toolRenderers<TArgs>(spec: ToolSpec<TArgs>) {
         : "";
 
       const header = (width: number) => {
-        const lead = `${glyph} ${theme.fg("toolTitle", title)}`;
         // Stats may already carry ANSI (diff +/−); avoid double-wrapping when
         // the hook returns theme-colored text.
         const statsStyled = stats
@@ -532,20 +538,7 @@ export function toolRenderers<TArgs>(spec: ToolSpec<TArgs>) {
         ]
           .filter(Boolean)
           .join(" ");
-        const reserved =
-          safeVisibleWidth(lead) +
-          (tailStyled ? safeVisibleWidth(tailStyled) + 1 : 0) +
-          (elapsed ? safeVisibleWidth(elapsed) + 2 : 0) +
-          1;
-        const budget = Math.max(8, width - reserved);
-        const arg = safeTruncateToWidth(
-          scrub(spec.arg(context.args, budget)),
-          budget,
-        );
-        const left = [lead, arg ? theme.fg("muted", arg) : "", tailStyled]
-          .filter(Boolean)
-          .join(" ");
-        return elapsed ? fitLine(left, elapsed, width) : left;
+        return resultHeader(theme, width, status, title, budget => scrub(spec.arg(context.args, budget)), tailStyled, elapsed);
       };
 
       const indent = (line: string) => `  ${theme.fg("dim", TREE.rail)} ${line}`;

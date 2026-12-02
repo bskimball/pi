@@ -19,7 +19,8 @@ const MAX_NESTED_ARGS_BYTES = 2_048;
 const MAX_NESTED_DETAILS_BYTES = 4_096;
 /** agy fails an MCP call after 180s (the ACP mcpServers entry cannot raise it), so hand long calls off before that. */
 export const RELAY_AFTER_MS = 150_000;
-const TURN_LIMIT_MS = 60 * 60_000;
+/** Abort only if Antigravity goes completely silent with no Pi tools running (matches other Pi providers' per-step timeouts). */
+export const IDLE_LIMIT_MS = 15 * 60_000;
 const errorResult = (text: string): BridgeToolResult => ({ isError: true, content: [{ type: "text", text }] });
 const UNSAFE_DISPLAY = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 export const safeDisplay = (text: string) => text.replace(UNSAFE_DISPLAY, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -251,10 +252,26 @@ interface Turn {
   contextUsed?: number;
   checkpoint?: { text: string; isError: boolean };
   violation?: string;
+  timedOut?: boolean;
+  activePiCalls: number;
   calls: NestedCallRecord[];
   callSeq: number;
+  touch: () => void;
   stop: () => void;
   update: (text: string, isReply: boolean) => void;
+}
+
+export class TurnError extends Error {
+  readonly calls: NestedCallRecord[];
+  readonly partialReply: string;
+  readonly cancelled: boolean;
+  constructor(message: string, options: { calls: NestedCallRecord[]; partialReply: string; cancelled: boolean }) {
+    super(message);
+    this.name = "TurnError";
+    this.calls = options.calls;
+    this.partialReply = options.partialReply;
+    this.cancelled = options.cancelled;
+  }
 }
 
 interface Relay { name: string; done: Promise<BridgeToolResult>; settled?: BridgeToolResult }
@@ -344,13 +361,21 @@ export class AntigravitySession {
     const seq = ++turn.callSeq;
     const startedAt = Date.now();
     turn.thinking = false;
+    turn.activePiCalls++;
+    turn.touch();
     turn.activity.pi(seq, name, args, "running");
     this.show(turn);
-    const outcome = await turn.ctx.executeTool(name, args, { signal }).catch(error => {
+    let outcome: Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
+    try {
+      outcome = await turn.ctx.executeTool(name, args, { signal });
+    } catch (error) {
       turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : "failed");
       this.show(turn);
       throw error;
-    });
+    } finally {
+      turn.activePiCalls = Math.max(0, turn.activePiCalls - 1);
+      turn.touch();
+    }
     const { result, isError } = outcome;
     turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : isError ? "failed" : "completed");
     this.show(turn);
@@ -433,6 +458,7 @@ export class AntigravitySession {
     if (update.sessionUpdate === "usage_update" && typeof update.size === "number" && update.size > 0) this.contextSize = update.size;
     const turn = this.turn;
     if (!turn?.prompting) return;
+    turn.touch();
     switch (update.sessionUpdate) {
       case "usage_update":
         if (typeof update.used === "number") turn.contextUsed = update.used;
@@ -548,11 +574,23 @@ export class AntigravitySession {
     return { input, output, cacheRead, cacheWrite, total: n(raw?.totalTokens) || input + output + cacheRead + cacheWrite, context: turn.contextUsed, contextSize: this.contextSize };
   }
 
-  async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"], bind: (sessionId: string) => void, activity = new TurnActivity()): Promise<TurnAnswer> {
+  async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"], bind: (sessionId: string) => void, activity = new TurnActivity(this.cwd)): Promise<TurnAnswer> {
     if (this.turn) throw new Error("Antigravity is already answering a prompt.");
     const controller = new AbortController();
-    const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(TURN_LIMIT_MS), ...(signal ? [signal] : [])]);
-    const turn: Turn = { ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, activity, calls: [], callSeq: 0, stop: () => controller.abort(), update };
+    const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, ...(signal ? [signal] : [])]);
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
+    const turn: Turn = {
+      ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, activity,
+      activePiCalls: 0, calls: [], callSeq: 0,
+      touch: () => {
+        clearIdle();
+        if (!turn.prompting || turn.activePiCalls > 0 || runSignal.aborted) return;
+        idleTimer = setTimeout(() => { turn.timedOut = true; controller.abort(); }, IDLE_LIMIT_MS);
+        idleTimer.unref();
+      },
+      stop: () => controller.abort(), update,
+    };
     this.turn = turn;
     try {
       runSignal.throwIfAborted();
@@ -561,26 +599,32 @@ export class AntigravitySession {
       if (!this.acceptsImages && prompt.some((block) => block.type === "image")) throw new Error("This Antigravity CLI does not support image input over ACP.");
       bind(this.sessionId!);
       turn.prompting = true;
+      turn.touch();
       const result = await this.peer!.request<AcpPromptResult>("session/prompt", { sessionId: this.sessionId, prompt }, { signal: runSignal });
       turn.prompting = false;
+      clearIdle();
       if (result.stopReason !== "end_turn") throw new Error(`Antigravity did not complete the turn (${safeDisplay(String(result.stopReason)).slice(0, 80)}).`);
       if (this.tools.length && !this.bridge.hasHandshake(this.tenant)) throw new Error("Antigravity did not connect to the Pi MCP tools.");
       const pending = [...this.relays.entries()].filter(([, relay]) => !relay.settled).map(([id, relay]) => `${relay.name} (${id})`);
       const note = pending.length ? `\n\n[Pi cancelled unfinished tool calls when the turn ended: ${pending.join(", ")}]` : "";
       return { text: turn.reply + (turn.truncated ? "\n[Antigravity response truncated]" : "") + note, usage: this.usage(result.usage, turn), calls: turn.calls };
     } catch (error) {
+      clearIdle();
       if (turn.prompting && this.sessionId && process.platform !== "win32") this.peer?.notify("session/cancel", { sessionId: this.sessionId });
       const cancelled = runSignal.aborted;
-      if (turn.violation) throw new Error(turn.violation);
+      const wrap = (message: string, wasCancelled = false) => new TurnError(message, { calls: turn.calls, partialReply: turn.reply, cancelled: wasCancelled });
+      if (turn.violation) throw wrap(turn.violation);
       if (turn.checkpoint !== undefined) return { ...turn.checkpoint, checkpoint: true, calls: turn.calls };
-      if (cancelled) throw new Error("Antigravity turn was cancelled or timed out.");
+      if (turn.timedOut) throw wrap("Antigravity turn timed out after inactivity.", true);
+      if (cancelled) throw wrap("Antigravity turn was cancelled.", true);
       if (error instanceof JsonRpcRemoteError) {
-        if (error.rpc.code === -32000) throw new Error("Antigravity authentication is required. Sign in with agy using your subscription account.");
-        if (error.method === "session/resume") throw new Error(`Antigravity could not reopen this conversation (code ${error.rpc.code}). Retry, or start a new Pi thread for a fresh conversation.`);
-        throw new Error(`Antigravity ACP rejected ${error.method} (code ${error.rpc.code}). See agy's local ACP log for details.`);
+        if (error.rpc.code === -32000) throw wrap("Antigravity authentication is required. Sign in with agy using your subscription account.");
+        if (error.method === "session/resume") throw wrap(`Antigravity could not reopen this conversation (code ${error.rpc.code}). Retry, or start a new Pi thread for a fresh conversation.`);
+        throw wrap(`Antigravity ACP rejected ${error.method} (code ${error.rpc.code}). See agy's local ACP log for details.`);
       }
-      throw error;
+      throw error instanceof Error ? wrap(error.message) : wrap(String(error));
     } finally {
+      clearIdle();
       turn.prompting = false;
       controller.abort(); // Ends every Pi tool call still running for this turn, including handed-off ones.
       this.relays.clear();

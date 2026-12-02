@@ -12,7 +12,7 @@ export function completedDispatch(manager: Manager, ticket: string) {
     !(entry.message.details as { checkpoint?: boolean } | undefined)?.checkpoint);
 }
 
-const NOTICE_TYPES = new Set(["async-task-settled", "async-task-recovery"]);
+const NOTICE_TYPES = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled"]);
 /**
  * Pi worker notices appended since Antigravity last finished a turn in this branch (or, on the
  * first Antigravity turn, since the previous model's last answer). Antigravity never sees Pi's

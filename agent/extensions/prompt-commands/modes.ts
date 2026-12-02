@@ -1205,7 +1205,8 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
     else if (state.mode === "apex-orchestrate") nativeGuidance = orchestrate;
     else if (state.mode === "fusion") nativeGuidance = fusionPreface + fusion;
     if (ctx?.model?.provider === "agy-acp") {
-      const acpCard = state.mode === "work" ? work : state.mode === "utopia" ? utopia || regular : state.mode === "pi" ? piBlock : nativeGuidance;
+      const workCard = joinPromptAppends(work, workToolGuidance(options, pi.getActiveTools()));
+      const acpCard = state.mode === "work" ? workCard : state.mode === "utopia" ? utopia || regular : state.mode === "pi" ? piBlock : nativeGuidance;
       pi.events.emit("pi:antigravity:mode", { mode: state.mode, instructions: acpCard });
     }
     pi.events.emit("pi:modes:guidance", { mode: state.mode, instructions: nativeGuidance });

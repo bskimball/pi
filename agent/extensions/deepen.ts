@@ -17,7 +17,7 @@ import {
 } from "./deepen/internal/runner.ts";
 
 const STATUS_KEY = "deepen";
-const ALLOWED_HELPER_TOOLS = new Set<string>(READ_ONLY_TOOLS);
+const ALLOWED_HELPER_TOOLS = new Set<string>([...READ_ONLY_TOOLS, "antigravity_acp_turn"]);
 
 function notify(
   ctx: ExtensionContext,

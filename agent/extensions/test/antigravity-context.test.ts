@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { DefaultResourceLoader, initTheme, SessionManager, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { completedDispatch, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
-import { AntigravitySession, compactNestedArgs, compactNestedDetails, compactTool, deniedKind, planTools } from "../antigravity-native/delegate.ts";
+import { AntigravitySession, compactNestedArgs, compactNestedDetails, compactTool, deniedKind, planTools, TurnError } from "../antigravity-native/delegate.ts";
 import installAntigravity from "../antigravity-native/index.ts";
 import { TurnActivity } from "../antigravity-native/activity.ts";
 
@@ -104,7 +104,7 @@ test("a worker turn is cancelled the moment Antigravity starts an action its rol
       turn: Record<string, unknown>; onUpdate(update: Record<string, unknown>): void; close(): Promise<void>;
     };
     let stopped = false;
-    session.turn = { prompting: true, reply: "", truncated: false, activity: new TurnActivity(), signal: new AbortController().signal, stop: () => { stopped = true; }, update: () => {} };
+    session.turn = { prompting: true, reply: "", truncated: false, activity: new TurnActivity(), signal: new AbortController().signal, activePiCalls: 0, touch: () => {}, stop: () => { stopped = true; }, update: () => {} };
     session.onUpdate({ sessionUpdate: "tool_call", kind, title: "File guard.txt", status: "in_progress" });
     assert.equal(stopped, cancelled, `${kind} with ${active.join(",")}`);
     assert.equal(typeof session.turn.violation === "string", cancelled);
@@ -130,15 +130,20 @@ test("ACP activity keeps concurrent actions distinct without exposing file outpu
   activity.pi(1, "bash", { command: "pwd" }, "running");
   native("c", undefined, "completed");
   assert.deepEqual(activity.snapshot(true).map(({ title, status }) => [title, status]), [
-    ["File alpha.ts", "completed"], ["File beta.ts", "failed"], ["pwd", "interrupted"],
+    ["alpha.ts", "completed"], ["beta.ts", "failed"], ["pwd", "interrupted"],
   ]);
   assert.equal(pending[0]?.status, "running", "earlier snapshots remain valid for live rendering");
   assert.equal(activity.snapshot()[2]?.status, "running");
   assert.doesNotMatch(JSON.stringify(activity.snapshot()), /PRIVATE_FILE_CONTENT/);
   activity.pi(1, "bash", { command: "pwd" }, "completed");
+  activity.pi(2, "todo_write", { todos: [{ content: "Fix timeout", status: "in_progress" }, { content: "Run tests", status: "pending" }] }, "completed");
+  assert.equal(activity.snapshot().at(-1)?.title, "2 todos · Fix timeout");
+  const cwdActivity = new TurnActivity(process.cwd());
+  cwdActivity.native({ sessionUpdate: "tool_call", toolCallId: "rel", title: `File /${resolve("agent/SYSTEM.md").replace(/\\/g, "/")}`, status: "completed", kind: "read" }, tools);
+  assert.equal(cwdActivity.snapshot()[0]?.title, "agent/SYSTEM.md");
   for (let i = 0; i < 100; i++) native(String(i), `File ${i}`, "completed");
   assert.equal(activity.snapshot().length, 64);
-  assert.equal(activity.snapshot().at(-1)?.title, "File 99");
+  assert.equal(activity.snapshot().at(-1)?.title, "99");
 });
 
 test("native resume links follow the last completed dispatch, not other scopes, abandoned branches or checkpoints", () => {
@@ -204,13 +209,27 @@ test("ACP turn transport is not a general delegation tool and cannot run with a 
     const ledger = new TurnActivity();
     ledger.pi(1, "bash", { command: "pwd" }, "running");
     const render = (isPartial: boolean) => renderer({ content: [{ type: "text", text: isPartial ? "Live reply" : "Antigravity finished its turn." }], details: { acpActivity: ledger.snapshot(), checkpoint: false } }, { expanded: false, isPartial }, paint, { isError: false } as never).render(70).join("\n");
-    assert.match(render(true), /bash\s+pwd.*running\nLive reply/);
+    assert.match(render(true), /bash\s+pwd\s+\d+ms\n\n\s+│ Live reply/);
     ledger.pi(1, "bash", { command: "pwd" }, "completed");
-    assert.match(render(false), /bash\s+pwd.*done/);
+    assert.match(render(false), /bash\s+pwd\s+\d+ms/);
     assert.doesNotMatch(render(false), /ticket|finished its turn|Live reply/);
+    const originalChrome = process.env.PI_UI_CHROME;
+    const originalSkin = process.env.PI_UI_SKIN;
+    try {
+      process.env.PI_UI_CHROME = "1";
+      process.env.PI_UI_SKIN = "hal";
+      const tokens = { fg: (key: string, value: string) => `[${key}:${value}]` } as never;
+      const view = renderer({ content: [], details: { acpActivity: ledger.snapshot() } }, { expanded: false, isPartial: false }, tokens, { isError: false } as never);
+      assert.match(view.render(100)[0]!, /^\[success:■\] \[toolTitle:bash\] \[muted:pwd\]\s+\[dim:\s*\d+ms\]$/);
+      process.env.PI_UI_CHROME = "0";
+      assert.match(view.render(100)[0]!, /^- bash\s+pwd\s+done$/);
+    } finally {
+      if (originalChrome === undefined) delete process.env.PI_UI_CHROME; else process.env.PI_UI_CHROME = originalChrome;
+      if (originalSkin === undefined) delete process.env.PI_UI_SKIN; else process.env.PI_UI_SKIN = originalSkin;
+    }
     const legacy = renderer({ content: [], details: { nestedCalls: [{ name: "bash", args: { command: "pwd" }, isError: false }] } },
       { expanded: false, isPartial: false }, paint, { isError: false } as never);
-    assert.match(legacy.render(70).join(" "), /bash\s+pwd.*done/);
+    assert.match(legacy.render(70).join(" "), /bash\s+pwd\s+\d+ms/);
     for (const [text, checkpoint, isError] of [["Model selection refused", false, true], ["Worker checkpoint reached", true, false]] as const) {
       const row = renderer({ content: [{ type: "text", text }], details: { checkpoint } }, { expanded: false, isPartial: false }, {} as never, { isError } as never);
       assert.ok(row.render(120).join(" ").includes(text));
@@ -403,4 +422,101 @@ test("nested Pi tool calls preserve bounded args and compact task worker details
   assert.equal(list.workers[0]?.id, "task_0");
   assert.ok(list.workers.length < list.total);
   assert.equal(compactNestedDetails("task_wait", { worker: { id: "x".repeat(5_000) } }), undefined);
+});
+
+test("settled workers, bg processes, /browser, /deploy, and TurnError partial replies work on agy-acp", async (t) => {
+  const originalSubagent = process.env.PI_SUBAGENT;
+  const originalApex = process.env.GOOEYPI_MANAGES_ASK_USER;
+  delete process.env.PI_SUBAGENT;
+  process.env.GOOEYPI_MANAGES_ASK_USER = "1";
+  try {
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    const eventHandlers = new Map<string, Array<(...args: any[]) => any>>();
+    let activeTools = ["bash"];
+    let registeredTool: any;
+    let registeredProvider: any;
+    let callNum = 0;
+    t.mock.method(AntigravitySession.prototype, "prompt", async () => {
+      if (++callNum === 1) return { text: "Handled wakeup" };
+      throw new TurnError("Antigravity turn was cancelled.", {
+        calls: [{ id: "1", name: "task_wait", args: { id: "task_7" }, text: "ok", isError: false, durationMs: 500 }],
+        partialReply: "Partial progress before cancel",
+        cancelled: true,
+      });
+    });
+    const api = {
+      events: {
+        on(name: string, fn: (...args: any[]) => any) {
+          const list = eventHandlers.get(name) ?? [];
+          list.push(fn);
+          eventHandlers.set(name, list);
+        },
+        emit(name: string, payload: unknown) {
+          for (const fn of eventHandlers.get(name) ?? []) fn(payload);
+        },
+      },
+      on(name: string, fn: (...args: any[]) => any) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+      registerTool(def: any) { registeredTool = def; },
+      registerProvider(_name: string, cfg: any) { registeredProvider = cfg; },
+      getActiveTools: () => [...activeTools],
+      setActiveTools: (names: string[]) => { activeTools = [...names]; },
+      getAllTools: () => [],
+      sendUserMessage() {},
+    } as any;
+    const ctx = {
+      mode: "rpc", hasUI: true, cwd: process.cwd(),
+      model: { provider: "agy-acp", id: "gemini-4-neon", api: "antigravity-agent-session", reasoning: true },
+      tools: [],
+      sessionManager: { getSessionId: () => "sess-wake", getSessionFile: () => undefined, getBranch: () => [] },
+      ui: { notify() {} },
+    } as any;
+    installAntigravity(api);
+    const emit = (name: string, event: any) => {
+      let result: any;
+      for (const fn of handlers.get(name) ?? []) result = fn(event, ctx);
+      return result;
+    };
+
+    // Allowed custom trigger (async-task-settled) arms and runs a turn.
+    const settledMsg = { role: "custom", customType: "async-task-settled", content: "task_1 settled", timestamp: 500 };
+    emit("before_agent_start", { messageType: "custom", message: settledMsg, systemPromptOptions: {} });
+    emit("message_start", { message: settledMsg });
+    const desc1 = registeredTool.prepareLoadout().descriptions.antigravity_acp_turn as string;
+    const msg1 = await registeredProvider.streamSimple(ctx.model, {
+      messages: [
+        { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: desc1, parameters: { type: "object" } }] },
+        { role: "user", content: [{ type: "text", text: "task_1 settled" }], timestamp: 500 },
+      ],
+    }, { sessionId: "sess-wake" }).result();
+    assert.equal(msg1.stopReason, "toolUse");
+    const res1 = await registeredTool.execute(msg1.content[0].id, { ticket: msg1.content[0].id }, undefined, undefined, ctx);
+    assert.equal(res1.isError, false);
+
+    // /deploy extension handoff passes input guard when allow-listed, and TurnError preserves partialReply + nestedCalls.
+    api.events.emit("pi:antigravity:allow-extension-input", { text: "Deploy prompt" });
+    assert.equal(emit("input", { text: "Deploy prompt", source: "extension" }), undefined);
+    emit("before_agent_start", { messageType: "user", prompt: "Deploy prompt", systemPromptOptions: {} });
+    emit("message_start", { message: { role: "user", content: [{ type: "text", text: "Deploy prompt" }], timestamp: 600 } });
+    const desc2 = registeredTool.prepareLoadout().descriptions.antigravity_acp_turn as string;
+    const msg2 = await registeredProvider.streamSimple(ctx.model, {
+      messages: [
+        { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: desc2, parameters: { type: "object" } }] },
+        { role: "user", content: [{ type: "text", text: "Deploy prompt" }], timestamp: 600 },
+      ],
+    }, { sessionId: "sess-wake" }).result();
+    const res2 = await registeredTool.execute(msg2.content[0].id, { ticket: msg2.content[0].id }, undefined, undefined, ctx);
+    assert.equal(res2.isError, true);
+    assert.match(res2.content[0].text, /Partial progress before cancel/);
+    assert.match(res2.content[0].text, /Antigravity turn was cancelled/);
+    assert.equal(res2.details.nestedCalls?.length, 1);
+    assert.equal(res2.details.nestedCalls?.[0]?.name, "task_wait");
+    await emit("session_shutdown", {});
+  } finally {
+    if (originalSubagent === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = originalSubagent;
+    if (originalApex === undefined) delete process.env.GOOEYPI_MANAGES_ASK_USER; else process.env.GOOEYPI_MANAGES_ASK_USER = originalApex;
+  }
 });

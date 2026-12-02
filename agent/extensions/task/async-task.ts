@@ -880,7 +880,6 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
   let nextId = 1;
   let dispatchSeq = 0;
   let agentBusy = false;
-  let directChat = () => false;
   let shuttingDown = false;
   let lastFleetKey = "";
   const dispatchWaitWakes = new Set<
@@ -1408,7 +1407,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
             })),
           },
         },
-        { triggerTurn: !directChat() },
+        { triggerTurn: true },
       );
     } catch {
       for (const w of pending) w.notifiedGeneration = w.generation - 1;
@@ -1484,7 +1483,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
           display: true,
           details: { id: worker.id, generation: worker.generation },
         },
-        { triggerTurn: !directChat(), deliverAs: "steer" },
+        { triggerTurn: true, deliverAs: "steer" },
       );
       worker.recoveryNotified = true;
     } catch {
@@ -4863,7 +4862,6 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
     uiPromptDepth = Math.max(0, uiPromptDepth - 1);
   });
   pi.on("session_start", (_event, ctx) => {
-    directChat = () => ctx?.model?.provider === "agy-acp";
     installFleetControl(fleetControl);
     if (process.env.PI_SUBAGENT !== "1") {
       installTaskExtensionRunner(extensionRunner);

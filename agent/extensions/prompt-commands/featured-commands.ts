@@ -95,6 +95,9 @@ function handOff(
   prompt: string,
   busyNotice = "Agent is busy; queued as follow-up.",
 ): void {
+  if (ctx.model?.provider === "agy-acp") {
+    pi.events.emit("pi:antigravity:allow-extension-input", { text: prompt });
+  }
   if (ctx.isIdle()) {
     pi.sendUserMessage(prompt);
     return;
