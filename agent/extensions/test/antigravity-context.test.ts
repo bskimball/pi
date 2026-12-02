@@ -7,6 +7,7 @@ import { DefaultResourceLoader, initTheme, SessionManager, SettingsManager, type
 import { completedDispatch, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
 import { AntigravitySession, compactNestedArgs, compactNestedDetails, compactTool, deniedKind, planTools } from "../antigravity-native/delegate.ts";
 import installAntigravity from "../antigravity-native/index.ts";
+import { TurnActivity } from "../antigravity-native/activity.ts";
 
 const exposure = (name: string, value: string) => ({ name, exposure: value });
 const fakeTool = (name: string, description = `${name} tool.`, parameters: Record<string, unknown> = { type: "object", properties: {} }) =>
@@ -103,7 +104,7 @@ test("a worker turn is cancelled the moment Antigravity starts an action its rol
       turn: Record<string, unknown>; onUpdate(update: Record<string, unknown>): void; close(): Promise<void>;
     };
     let stopped = false;
-    session.turn = { prompting: true, reply: "", truncated: false, stop: () => { stopped = true; }, update: () => {} };
+    session.turn = { prompting: true, reply: "", truncated: false, activity: new TurnActivity(), signal: new AbortController().signal, stop: () => { stopped = true; }, update: () => {} };
     session.onUpdate({ sessionUpdate: "tool_call", kind, title: "File guard.txt", status: "in_progress" });
     assert.equal(stopped, cancelled, `${kind} with ${active.join(",")}`);
     assert.equal(typeof session.turn.violation === "string", cancelled);
@@ -111,6 +112,33 @@ test("a worker turn is cancelled the moment Antigravity starts an action its rol
     session.turn = undefined as never;
     await session.close();
   }
+});
+
+test("ACP activity keeps concurrent actions distinct without exposing file output, thoughts or duplicate MCP calls", () => {
+  const activity = new TurnActivity();
+  const tools = new Set(["bash"]);
+  const native = (toolCallId: string, title: string | undefined, status: string) => activity.native({
+    sessionUpdate: title ? "tool_call" : "tool_call_update", toolCallId, title, status, kind: "read",
+    rawOutput: { content: "PRIVATE_FILE_CONTENT" },
+  }, tools);
+  native("a", "File alpha.ts", "in_progress");
+  native("b", "File beta.ts", "in_progress");
+  const pending = activity.snapshot();
+  native("a", undefined, "completed");
+  native("b", undefined, "failed");
+  native("c", "Run mcp_pi_bash", "in_progress");
+  activity.pi(1, "bash", { command: "pwd" }, "running");
+  native("c", undefined, "completed");
+  assert.deepEqual(activity.snapshot(true).map(({ title, status }) => [title, status]), [
+    ["File alpha.ts", "completed"], ["File beta.ts", "failed"], ["pwd", "interrupted"],
+  ]);
+  assert.equal(pending[0]?.status, "running", "earlier snapshots remain valid for live rendering");
+  assert.equal(activity.snapshot()[2]?.status, "running");
+  assert.doesNotMatch(JSON.stringify(activity.snapshot()), /PRIVATE_FILE_CONTENT/);
+  activity.pi(1, "bash", { command: "pwd" }, "completed");
+  for (let i = 0; i < 100; i++) native(String(i), `File ${i}`, "completed");
+  assert.equal(activity.snapshot().length, 64);
+  assert.equal(activity.snapshot().at(-1)?.title, "File 99");
 });
 
 test("native resume links follow the last completed dispatch, not other scopes, abandoned branches or checkpoints", () => {
@@ -170,7 +198,19 @@ test("ACP turn transport is not a general delegation tool and cannot run with a 
     assert.equal(tool.exposure, "model-only");
     assert.equal(tool.defaultActive, false);
     initTheme("dark", false);
+    assert.deepEqual(tool.renderCall!({ ticket: "dispatch-only" }, {} as never, {} as never).render(100), []);
     const renderer = tool.renderResult!;
+    const paint = { fg: (_color: string, text: string) => text } as never;
+    const ledger = new TurnActivity();
+    ledger.pi(1, "bash", { command: "pwd" }, "running");
+    const render = (isPartial: boolean) => renderer({ content: [{ type: "text", text: isPartial ? "Live reply" : "Antigravity finished its turn." }], details: { acpActivity: ledger.snapshot(), checkpoint: false } }, { expanded: false, isPartial }, paint, { isError: false } as never).render(70).join("\n");
+    assert.match(render(true), /bash\s+pwd.*running\nLive reply/);
+    ledger.pi(1, "bash", { command: "pwd" }, "completed");
+    assert.match(render(false), /bash\s+pwd.*done/);
+    assert.doesNotMatch(render(false), /ticket|finished its turn|Live reply/);
+    const legacy = renderer({ content: [], details: { nestedCalls: [{ name: "bash", args: { command: "pwd" }, isError: false }] } },
+      { expanded: false, isPartial: false }, paint, { isError: false } as never);
+    assert.match(legacy.render(70).join(" "), /bash\s+pwd.*done/);
     for (const [text, checkpoint, isError] of [["Model selection refused", false, true], ["Worker checkpoint reached", true, false]] as const) {
       const row = renderer({ content: [{ type: "text", text }], details: { checkpoint } }, { expanded: false, isPartial: false }, {} as never, { isError } as never);
       assert.ok(row.render(120).join(" ").includes(text));

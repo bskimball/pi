@@ -4,7 +4,9 @@ import { join, relative, resolve, isAbsolute } from "node:path";
 import { Type } from "typebox";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { Markdown, Text } from "@earendil-works/pi-tui";
+import { Container, Markdown } from "@earendil-works/pi-tui";
+import { TurnActivity, type AcpActivity } from "./activity.ts";
+import { activityView } from "./activity-view.ts";
 import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, type NestedCallRecord, type ToolPlan, type TurnUsage } from "./delegate.ts";
 import { completedDispatch, pendingNotices, resumeLink } from "./resume.ts";
 
@@ -243,7 +245,7 @@ export default function install(pi: ExtensionAPI) {
     await closeConversation();
   });
 
-  pi.registerTool<typeof turnParams, { checkpoint: boolean; nestedCalls?: NestedCallRecord[] }>({
+  pi.registerTool<typeof turnParams, { checkpoint: boolean; nestedCalls?: NestedCallRecord[]; acpActivity?: AcpActivity[]; acpReply?: boolean }>({
     name: TURN_TOOL,
     label: "Antigravity ACP",
     description: "Internal transport for one user turn in the selected Antigravity ACP session.",
@@ -253,16 +255,22 @@ export default function install(pi: ExtensionAPI) {
     executionMode: "sequential",
     reachesTools: () => "all",
     prepareLoadout: () => pending ? { descriptions: { [TURN_TOOL]: `Client dispatch ${pending.ticket}` } } : { hiddenDeclarations: [TURN_TOOL] },
-    renderCall(_args, theme) { return new Text(theme.fg("toolTitle", "Antigravity ACP"), 0, 0); },
-    renderResult(result) {
-      const text = result.content.find(part => part.type === "text")?.text ?? "";
-      return new Markdown(safeDisplay(text), 0, 0, getMarkdownTheme());
+    renderShell: "self",
+    renderCall() { return new Container(); },
+    renderResult(result, { isPartial, expanded }, theme, context) {
+      const rows = result.details?.acpActivity ?? TurnActivity.fromReceipts(result.details?.nestedCalls);
+      const text = safeDisplay(result.content.find(part => part.type === "text")?.text ?? "");
+      const view = new Container();
+      view.addChild(activityView(rows, isPartial ? text : "", expanded, theme));
+      if (!isPartial && (context.isError || result.details?.checkpoint)) view.addChild(new Markdown(text, 0, 0, getMarkdownTheme()));
+      return view;
     },
     async execute(toolCallId, { ticket }, signal, onUpdate, ctx) {
       const current = dispatch;
-      const result = (text: string, isError = false, checkpoint = false, nestedCalls?: NestedCallRecord[]) => ({
+      const activity = new TurnActivity();
+      const result = (text: string, isError = false, checkpoint = false, nestedCalls?: NestedCallRecord[], partial?: { reply: boolean }) => ({
         content: [{ type: "text" as const, text }],
-        details: { checkpoint, ...(nestedCalls?.length ? { nestedCalls } : {}) },
+        details: { checkpoint, acpActivity: activity.snapshot(!partial), ...(partial?.reply ? { acpReply: true } : {}), ...(nestedCalls?.length ? { nestedCalls } : {}) },
         isError,
         terminate: true,
       });
@@ -299,10 +307,11 @@ export default function install(pi: ExtensionAPI) {
         const prompt: (TextContent | ImageContent)[] = [...(text ? [{ type: "text" as const, text }] : []), ...(current.prompt.images ?? [])];
         onUpdate?.(result("Waiting for Antigravity…"));
         const live = conversation;
-        const answer = await live.session.prompt(model.id, current.effort, prompt, ctx, signal, (update) => onUpdate?.(result(update)), id => {
-          live.link?.bind(id, ticket);
-          live.lastTicket = ticket;
-        });
+        const answer = await live.session.prompt(model.id, current.effort, prompt, ctx, signal,
+          (text, reply) => onUpdate?.(result(text, false, false, undefined, { reply })), id => {
+            live.link?.bind(id, ticket);
+            live.lastTicket = ticket;
+          }, activity);
         const nestedCalls = (answer.calls ?? []).map(call => ({ ...call, id: `${ticket}/${call.id}` }));
         if (answer.checkpoint) {
           try { await closeConversation(); }

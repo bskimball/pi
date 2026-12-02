@@ -7,6 +7,7 @@ import {
   type AcpConfigOption, type AcpInitializeResult, type AcpNewSessionResult, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionUpdate, type AcpUsage,
 } from "./jsonrpc.ts";
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from "./mcp-bridge.ts";
+import { TurnActivity } from "./activity.ts";
 
 const modelConfig = (configs?: AcpConfigOption[]) => configs?.find((option) => option.id === "model" || option.category === "model");
 const offeredModels = (config?: AcpConfigOption) => (config?.options ?? [])
@@ -245,14 +246,15 @@ interface Turn {
   prompting: boolean;
   reply: string;
   truncated: boolean;
-  activity?: string;
+  thinking?: boolean;
+  activity: TurnActivity;
   contextUsed?: number;
   checkpoint?: { text: string; isError: boolean };
   violation?: string;
   calls: NestedCallRecord[];
   callSeq: number;
   stop: () => void;
-  update: (text: string) => void;
+  update: (text: string, isReply: boolean) => void;
 }
 
 interface Relay { name: string; done: Promise<BridgeToolResult>; settled?: BridgeToolResult }
@@ -335,14 +337,23 @@ export class AntigravitySession {
   }
 
   private show(turn: Turn) {
-    const activity = turn.activity ? `\n\n› ${turn.activity}` : "";
-    turn.update(turn.reply ? `${turn.reply}${activity}` : turn.activity ? `Antigravity: ${turn.activity}` : "Waiting for Antigravity…");
+    if (turn.prompting && !turn.signal.aborted) turn.update(turn.reply || (turn.thinking ? "Thinking…" : ""), !!turn.reply);
   }
 
   private async execute(turn: Turn, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<BridgeToolResult> {
     const seq = ++turn.callSeq;
     const startedAt = Date.now();
-    const { result, isError } = await turn.ctx.executeTool(name, args, { signal });
+    turn.thinking = false;
+    turn.activity.pi(seq, name, args, "running");
+    this.show(turn);
+    const outcome = await turn.ctx.executeTool(name, args, { signal }).catch(error => {
+      turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : "failed");
+      this.show(turn);
+      throw error;
+    });
+    const { result, isError } = outcome;
+    turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : isError ? "failed" : "completed");
+    this.show(turn);
     const content = bridgeContent(result.content);
     if (turn.calls.length < MAX_NESTED_RECORDS) {
       const text = content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
@@ -427,7 +438,7 @@ export class AntigravitySession {
         if (typeof update.used === "number") turn.contextUsed = update.used;
         return;
       case "agent_thought_chunk":
-        if (!turn.activity) { turn.activity = "thinking"; this.show(turn); }
+        if (!turn.thinking) { turn.thinking = true; this.show(turn); }
         return;
       case "tool_call":
       case "tool_call_update": {
@@ -439,9 +450,8 @@ export class AntigravitySession {
           turn.stop();
           return;
         }
-        const title = typeof update.title === "string" && update.title ? safeDisplay(update.title).slice(0, 120) : undefined;
-        if (update.status === "completed" || update.status === "failed") turn.activity = undefined;
-        else if (title) turn.activity = title;
+        turn.thinking = false;
+        turn.activity.native(update, this.toolNames);
         this.show(turn);
         return;
       }
@@ -451,7 +461,7 @@ export class AntigravitySession {
         turn.truncated ||= update.content.text.length > remaining;
         if (remaining <= 0) return;
         turn.reply += update.content.text.slice(0, remaining);
-        turn.activity = undefined;
+        turn.thinking = false;
         this.show(turn);
       }
     }
@@ -538,11 +548,11 @@ export class AntigravitySession {
     return { input, output, cacheRead, cacheWrite, total: n(raw?.totalTokens) || input + output + cacheRead + cacheWrite, context: turn.contextUsed, contextSize: this.contextSize };
   }
 
-  async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"], bind: (sessionId: string) => void): Promise<TurnAnswer> {
+  async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"], bind: (sessionId: string) => void, activity = new TurnActivity()): Promise<TurnAnswer> {
     if (this.turn) throw new Error("Antigravity is already answering a prompt.");
     const controller = new AbortController();
     const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(TURN_LIMIT_MS), ...(signal ? [signal] : [])]);
-    const turn: Turn = { ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, calls: [], callSeq: 0, stop: () => controller.abort(), update };
+    const turn: Turn = { ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, activity, calls: [], callSeq: 0, stop: () => controller.abort(), update };
     this.turn = turn;
     try {
       runSignal.throwIfAborted();
