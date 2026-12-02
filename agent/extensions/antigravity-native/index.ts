@@ -1,9 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
 import { Type } from "typebox";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
-import { getAgentDir, getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text } from "@earendil-works/pi-tui";
 import { AntigravitySession, antigravityTools, safeDisplay } from "./delegate.ts";
 
@@ -24,15 +22,7 @@ interface Input {
   images?: ImageContent[];
 }
 
-function localYoloEnabled() {
-  const dir = getAgentDir();
-  if (!isAbsolute(dir)) return false;
-  try { return JSON.parse(readFileSync(join(dir, "antigravity-acp.local.json"), "utf8"))?.permissionMode === "yolo"; }
-  catch { return false; }
-}
-
 export default function install(pi: ExtensionAPI) {
-  const yolo = localYoloEnabled();
   let armed = false;
   let input: Input | undefined;
   let pending: (Input & { ticket: string; stamp?: number }) | undefined;
@@ -137,7 +127,7 @@ export default function install(pi: ExtensionAPI) {
           if (conversation) ctx.ui.notify("Pi's instructions or available tools changed. Starting a fresh Antigravity conversation without replaying chat history.", "info");
           await closeConversation();
           signal?.throwIfAborted();
-          conversation = { key, session: new AntigravitySession(ctx.cwd, tools, instructions, yolo) };
+          conversation = { key, session: new AntigravitySession(ctx.cwd, tools, instructions) };
         }
         const prompt: (TextContent | ImageContent)[] = [...(current.prompt.text ? [{ type: "text" as const, text: current.prompt.text }] : []), ...(current.prompt.images ?? [])];
         onUpdate?.(result("Waiting for Antigravity…"));

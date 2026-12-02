@@ -44,7 +44,7 @@ export class AntigravitySession {
   private starting?: Promise<void>;
   private closing?: Promise<void>;
 
-  constructor(private readonly cwd: string, private readonly tools: BridgeTool[], private readonly instructions = "", private readonly yolo = false) {
+  constructor(private readonly cwd: string, private readonly tools: BridgeTool[], private readonly instructions = "") {
     this.bridge = new McpBridge({
       authorize: (key, bearer) => !this.lifetime.signal.aborted && key === this.tenant && bearer !== undefined &&
         /^[a-f0-9]{64}$/.test(bearer) && timingSafeEqual(Buffer.from(this.secret), Buffer.from(bearer)),
@@ -67,10 +67,7 @@ export class AntigravitySession {
     if (!turn?.prompting || request.tenantKey !== this.tenant || (request.conversationId !== undefined && request.conversationId !== this.sessionId) ||
         !this.tools.some(({ name }) => request.name === name)) return errorResult("Tool unavailable to this Antigravity session.");
     const signal = AbortSignal.any([turn.signal, request.signal]);
-    if (!this.yolo && !await this.approve(turn, `Allow Antigravity to use Pi's ${request.name} tool once?`, `Workspace: ${this.cwd}\n${JSON.stringify(request.arguments, null, 2)}`, signal)) {
-      return errorResult("Pi tool call was not approved. Review one call at a time.");
-    }
-    if (!turn.prompting || signal.aborted) return errorResult("ACP turn ended or was cancelled.");
+    if (signal.aborted) return errorResult("ACP turn ended or was cancelled.");
     const { result, isError } = await turn.ctx.executeTool(request.name, request.arguments, { signal });
     if (result.terminate) {
       turn.prompting = false;
@@ -81,7 +78,7 @@ export class AntigravitySession {
   }
 
   async catalog(signal: AbortSignal) {
-    await this.open(signal);
+    await this.open(signal, "catalog");
     const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
     return offeredModels(this.model).map(option => {
       const offered = levels.filter(level => this.inventory.includes(`${option.value}-${level}`));
@@ -90,14 +87,14 @@ export class AntigravitySession {
     });
   }
 
-  private open(signal: AbortSignal) {
-    return this.starting ??= this.start(AbortSignal.any([signal, this.lifetime.signal]));
+  private open(signal: AbortSignal, purpose: "catalog" | "chat") {
+    return this.starting ??= this.start(AbortSignal.any([signal, this.lifetime.signal]), purpose);
   }
 
-  private async start(signal: AbortSignal) {
+  private async start(signal: AbortSignal, purpose: "catalog" | "chat") {
     if (this.tools.length) await this.bridge.start();
     signal.throwIfAborted();
-    const child = this.host.spawnAcp(["acp", "--process-per-session", "--sandbox", ...(this.yolo ? ["--dangerously-skip-permissions"] : [])], this.cwd);
+    const child = this.host.spawnAcp(["acp", "--process-per-session", "--sandbox", ...(purpose === "chat" ? ["--dangerously-skip-permissions"] : [])], this.cwd);
     const link = new JsonRpcPeer(child.stdout, child.stdin, {
       onRequest: async (method, params) => {
         if (method !== "session/request_permission") throw new Error("Unsupported ACP client request");
@@ -179,7 +176,7 @@ export class AntigravitySession {
     this.turn = turn;
     try {
       runSignal.throwIfAborted();
-      await this.open(runSignal);
+      await this.open(runSignal, "chat");
       await this.select(modelId, effort, runSignal);
       if (!this.acceptsImages && prompt.some((block) => block.type === "image")) throw new Error("This Antigravity CLI does not support image input over ACP.");
       turn.prompting = true;
