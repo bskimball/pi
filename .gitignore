@@ -6,6 +6,7 @@ agent/mcp-auth.json
 agent/mcp-auth-refresh-*.lock/
 agent/mcp-adapter.json
 agent/USER_PROFILE.local.md
+agent/antigravity-acp.local.json
 web-search.json
 jev.json
 .env

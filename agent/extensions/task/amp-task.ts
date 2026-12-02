@@ -602,7 +602,7 @@ export default function (pi: ExtensionAPI) {
         (mode === "utopia" && isFusionOnlyAgent(params.agent));
       if (forwardToSidekick) {
         if (ctx.model?.provider === "agy-acp") return {
-          content: [{ type: "text", text: "This request starts a persistent sidekick. Call task_start explicitly for separate Pi approval." }],
+          content: [{ type: "text", text: "This request starts a persistent sidekick. Call task_start explicitly so Pi can apply its task_start policies." }],
           isError: true, details: {},
         };
         const request: {

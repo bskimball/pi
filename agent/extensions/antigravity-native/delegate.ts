@@ -44,7 +44,7 @@ export class AntigravitySession {
   private starting?: Promise<void>;
   private closing?: Promise<void>;
 
-  constructor(private readonly cwd: string, private readonly tools: BridgeTool[], private readonly instructions = "") {
+  constructor(private readonly cwd: string, private readonly tools: BridgeTool[], private readonly instructions = "", private readonly yolo = false) {
     this.bridge = new McpBridge({
       authorize: (key, bearer) => !this.lifetime.signal.aborted && key === this.tenant && bearer !== undefined &&
         /^[a-f0-9]{64}$/.test(bearer) && timingSafeEqual(Buffer.from(this.secret), Buffer.from(bearer)),
@@ -67,7 +67,7 @@ export class AntigravitySession {
     if (!turn?.prompting || request.tenantKey !== this.tenant || (request.conversationId !== undefined && request.conversationId !== this.sessionId) ||
         !this.tools.some(({ name }) => request.name === name)) return errorResult("Tool unavailable to this Antigravity session.");
     const signal = AbortSignal.any([turn.signal, request.signal]);
-    if (!await this.approve(turn, `Allow Antigravity to use Pi's ${request.name} tool once?`, `Workspace: ${this.cwd}\n${JSON.stringify(request.arguments, null, 2)}`, signal)) {
+    if (!this.yolo && !await this.approve(turn, `Allow Antigravity to use Pi's ${request.name} tool once?`, `Workspace: ${this.cwd}\n${JSON.stringify(request.arguments, null, 2)}`, signal)) {
       return errorResult("Pi tool call was not approved. Review one call at a time.");
     }
     if (!turn.prompting || signal.aborted) return errorResult("ACP turn ended or was cancelled.");
@@ -97,7 +97,7 @@ export class AntigravitySession {
   private async start(signal: AbortSignal) {
     if (this.tools.length) await this.bridge.start();
     signal.throwIfAborted();
-    const child = this.host.spawnAcp(["acp", "--process-per-session", "--sandbox"], this.cwd);
+    const child = this.host.spawnAcp(["acp", "--process-per-session", "--sandbox", ...(this.yolo ? ["--dangerously-skip-permissions"] : [])], this.cwd);
     const link = new JsonRpcPeer(child.stdout, child.stdin, {
       onRequest: async (method, params) => {
         if (method !== "session/request_permission") throw new Error("Unsupported ACP client request");
