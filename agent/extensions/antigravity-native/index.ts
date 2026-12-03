@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, relative, resolve, isAbsolute } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { Type } from "typebox";
-import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type ImageContent, type Model, type TextContent } from "@earendil-works/pi-ai";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown } from "@earendil-works/pi-tui";
 import { TurnActivity, type AcpActivity } from "./activity.ts";
 import { activityView } from "./activity-view.ts";
-import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, TurnError, type NestedCallRecord, type ToolPlan, type TurnUsage } from "./delegate.ts";
+import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, TurnError, type NestedCallRecord, type ToolPlan, type TurnMetrics, type TurnUsage } from "./delegate.ts";
 import { completedDispatch, pendingNotices, resumeLink } from "./resume.ts";
 
 type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
@@ -41,7 +42,20 @@ interface Input {
   text: string;
   images?: ImageContent[];
 }
+interface Dispatch { ticket: string; prompt: Input; effort?: string; userRequest?: boolean; cancellation: AbortController }
 interface SkillRef { name: string; description: string; filePath: string }
+
+function matchesThread(input: Pick<Input, "model" | "session">, ctx: ExtensionContext) {
+  return input.model === ctx.model?.id && input.session === ctx.sessionManager.getSessionId();
+}
+function redirectedPrompt(previous: Input | undefined, input: Input): Input {
+  if (!previous || (!previous.text && !previous.images?.length)) return input;
+  return {
+    ...input,
+    text: `The active ACP turn was interrupted by the user. Completed edits or tool actions are not undone; check current state rather than replaying actions.\n\nInterrupted request:\n${previous.text}\n\nLatest user direction (takes precedence):\n${input.text}`,
+    images: [...(previous.images ?? []), ...(input.images ?? [])],
+  };
+}
 
 function summarizeNames(names: readonly string[]) {
   const groups = new Map<string, number>();
@@ -108,10 +122,13 @@ function piSkills(skills: readonly { name?: string; description?: string; filePa
 export default function install(pi: ExtensionAPI) {
   let armed = false;
   let input: Pick<Input, "model" | "session"> | undefined;
-  let requeueing: Input[] = [];
-  let pending: (Input & { ticket: string; stamp?: number }) | undefined;
-  let dispatch: { ticket: string; prompt: Input; effort?: string } | undefined;
-  let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string } | undefined;
+  let activeDispatch: Dispatch | undefined;
+  let recoveryQueueScope: Pick<Input, "model" | "session"> | undefined;
+  let interrupted: Input | undefined;
+  let liveWindow: { model: Model<any>; catalogWindow: number } | undefined;
+  let pending: (Input & { ticket: string; stamp?: number; userRequest?: boolean; cancelBeforeDispatch?: boolean }) | undefined;
+  let dispatch: Dispatch | undefined;
+  let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string; closing?: Promise<void> } | undefined;
   let completed: { ticket: string; answer: string; usage?: TurnUsage; model: string; session: string } | undefined;
   let modeId = "", modeCard = "";
   let contextSections = new Map<string, string>();
@@ -151,39 +168,72 @@ export default function install(pi: ExtensionAPI) {
 
   async function closeConversation() {
     const current = conversation;
-    conversation = undefined;
-    try { await current?.session.close(); } finally { current?.link?.close(); }
+    if (!current) return;
+    if (current.closing) return current.closing;
+    const closing = current.session.close().then(() => {
+      current.link?.close();
+      if (conversation === current) conversation = undefined;
+    });
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    current.closing = Promise.race([closing, new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("Antigravity or a Pi tool is still shutting down. No new ACP turn was started.")), 8_000);
+    })]).finally(() => clearTimeout(deadline));
+    return current.closing;
   }
   function clearTurn() {
-    input = pending = dispatch = completed = undefined;
+    input = pending = dispatch = completed = interrupted = undefined;
     if (!armed) return;
     armed = false;
     const active = pi.getActiveTools();
     if (active.includes(TURN_TOOL)) pi.setActiveTools(active.filter((name) => name !== TURN_TOOL));
   }
 
-  pi.on("session_start", async () => {
+  function restoreCatalogWindow() {
+    if (liveWindow) liveWindow.model.contextWindow = liveWindow.catalogWindow;
+    liveWindow = undefined;
+  }
+  function applyLiveWindow(model: Model<any>, size: number) {
+    if (!Number.isSafeInteger(size) || size <= 0) return;
+    // Pi 1.7 reads this field on the active model; changing model selection would also reset thinking.
+    if (liveWindow?.model !== model) {
+      restoreCatalogWindow();
+      liveWindow = { model, catalogWindow: model.contextWindow };
+    }
+    model.contextWindow = size;
+  }
+  function resetScopedState() {
+    activeDispatch?.cancellation.abort();
+    restoreCatalogWindow();
+    clearTurn();
+  }
+  function retainedRecoveryQueue(ctx: ExtensionContext) {
+    if (!recoveryQueueScope || recoveryQueueScope.session !== ctx.sessionManager.getSessionId()) return;
+    if (ctx.hasPendingMessages()) return recoveryQueueScope;
+    if (ctx.isIdle()) recoveryQueueScope = undefined;
+  }
+  function hasForeignRecoveryQueue(ctx: ExtensionContext) {
+    const scope = retainedRecoveryQueue(ctx);
+    return scope && (!isAntigravity(ctx.model) || !matchesThread(scope, ctx));
+  }
+  const recoveryQueueWarning = "Queued messages belong to the previous Antigravity model. Restore that model or clear the queue before sending.";
+  pi.on("session_start", async (_event, ctx) => {
+    if (recoveryQueueScope?.session !== ctx.sessionManager.getSessionId()) recoveryQueueScope = undefined;
     modeId = modeCard = "";
     contextSections = new Map();
     allowedExtensionInputs = [];
     skills = [];
-    requeueing = [];
-    clearTurn();
+    resetScopedState();
     await closeConversation();
   });
   pi.on("input", (event, ctx) => {
+    if (hasForeignRecoveryQueue(ctx)) {
+      ctx.ui.notify(recoveryQueueWarning, "warning");
+      return { action: "handled" };
+    }
     if (!ctx.model || !isAntigravity(ctx.model)) return;
     const sessionId = ctx.sessionManager.getSessionId();
     const modelId = ctx.model.id;
     if (supportedHost(ctx) && event.source === "extension" && event.streamingBehavior !== "steer") {
-      const index = requeueing.findIndex(item => item.session === sessionId && item.model === modelId && item.text === event.text &&
-        (item.images?.length ?? 0) === (event.images?.length ?? 0) &&
-        (item.images ?? []).every((image, i) => image.data === event.images?.[i]?.data && image.mimeType === event.images?.[i]?.mimeType));
-      if (index >= 0) {
-        requeueing.splice(index, 1);
-        if (!event.streamingBehavior) input = { model: modelId, session: sessionId };
-        return;
-      }
       const allowedIdx = allowedExtensionInputs.indexOf(event.text);
       if (allowedIdx >= 0) {
         allowedExtensionInputs.splice(allowedIdx, 1);
@@ -201,18 +251,25 @@ export default function install(pi: ExtensionAPI) {
         ctx.ui.notify("This Antigravity worker cannot take steering mid-turn. Send the message with task_send mode=follow_up or after it settles.", "warning");
         return { action: "handled" };
       }
-      const content: (TextContent | ImageContent)[] = [
-        ...(event.text ? [{ type: "text" as const, text: event.text }] : []),
-        ...(event.images ?? []),
-      ];
-      ctx.ui.notify("Antigravity runs one turn at a time; queued your message to run as soon as this turn finishes.", "info");
-      requeueing.push({ model: modelId, session: sessionId, text: event.text, images: event.images });
-      pi.sendUserMessage(content.length ? content : event.text, { deliverAs: "followUp", expandPromptTemplates: true });
-      return { action: "handled" };
+      if (!event.text.trim() && !event.images?.length) return { action: "handled" };
+      const current = activeDispatch ?? dispatch;
+      if (current && matchesThread(current.prompt, ctx) && !current.cancellation.signal.aborted) {
+        // Cancel only the transport. Pi's normal abort can clear or restore the user's queue.
+        interrupted = current.prompt;
+        current.cancellation.abort();
+        ctx.ui.notify("Stopping the active Antigravity turn to apply your steering. Use Follow up to wait instead.", "info");
+      } else if (!current && pending?.stamp !== undefined && matchesThread(pending, ctx)) {
+        pending.cancelBeforeDispatch = true;
+      }
+      return; // Pi delivers this steer (including images and expanded templates) before follow-ups.
     }
     input = { model: modelId, session: sessionId };
   });
   pi.on("before_agent_start", (event, ctx) => {
+    if (hasForeignRecoveryQueue(ctx)) {
+      ctx.abort();
+      return;
+    }
     const submitted = input;
     clearTurn();
     if (!ctx.model || !isAntigravity(ctx.model) || !supportedHost(ctx)) return;
@@ -230,6 +287,7 @@ export default function install(pi: ExtensionAPI) {
     if (!pending) return;
     const isCustom = message.role === "custom" && ALLOWED_CUSTOM_TRIGGERS.has((message as { customType?: string }).customType ?? "");
     if (message.role !== "user" && !isCustom) return;
+    if (message.role === "user") pending.userRequest = true;
     const text = typeof message.content === "string"
       ? message.content
       : message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
@@ -241,6 +299,8 @@ export default function install(pi: ExtensionAPI) {
       pending.text = text;
       pending.images = images.length ? images : undefined;
     } else {
+      // If Pi delivered the steer before the first ACP request, send both messages together.
+      if (message.role === "user") pending.cancelBeforeDispatch = false;
       if (text) pending.text = pending.text ? `${pending.text}\n\n${text}` : text;
       if (images.length) pending.images = [...(pending.images ?? []), ...images];
       pending.stamp = message.timestamp;
@@ -248,8 +308,16 @@ export default function install(pi: ExtensionAPI) {
   });
   pi.on("turn_end", (event, ctx) => {
     if (!armed || !ctx.model || !isAntigravity(ctx.model) || !supportedHost(ctx)) return;
-    if (event.message.role !== "assistant" || pending || dispatch || completed) return;
+    if (event.message.role !== "assistant" || dispatch) return;
     const stopped = event.message.stopReason === "stop";
+    if (pending) {
+      // Pi can deliver a steer while we emit the preceding ACP answer. Its payload is already
+      // captured; queue an empty continuation so that it gets a separate ACP request.
+      if (stopped && pending.stamp !== undefined) {
+        pi.sendMessage({ customType: "antigravity_continue", content: [], display: false }, { deliverAs: "steer" });
+      }
+      return;
+    }
     const transportEnded = event.message.stopReason === "toolUse" && event.toolResults.some(result => result.toolName === TURN_TOOL);
     if (!stopped && !transportEnded) return;
     // Pi prepares the loadout before delivering queued messages. The ticket carries no
@@ -257,11 +325,23 @@ export default function install(pi: ExtensionAPI) {
     pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: "", ticket: randomUUID() };
   });
   pi.on("agent_end", clearTurn);
-  pi.on("model_select", async (event) => {
-    if (!isAntigravity(event.model) && isAntigravity(event.previousModel)) {
-      requeueing = [];
-      clearTurn();
-      await closeConversation();
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!ctx.hasPendingMessages()) recoveryQueueScope = undefined;
+  });
+  pi.on("model_select", async ({ model, previousModel }, ctx) => {
+    if (!previousModel || !isAntigravity(previousModel)) return;
+    if (liveWindow?.model !== model) restoreCatalogWindow();
+    const leavingAcp = !isAntigravity(model);
+    if (leavingAcp || model.id !== previousModel.id) {
+      const scope = recoveryQueueScope;
+      if (scope?.model === previousModel.id && scope.session === ctx.sessionManager.getSessionId()) {
+        // The queue can outlive the failed dispatch. A transport-only abort would let
+        // Pi drain it against the newly selected model, even during a later turn.
+        if (!ctx.isIdle()) ctx.abort();
+        if (retainedRecoveryQueue(ctx)) ctx.ui.notify(recoveryQueueWarning, "warning");
+      }
+      resetScopedState();
+      if (leavingAcp) await closeConversation();
     }
   });
   // Antigravity keeps and compacts its own context; Pi's transcript is never sent to it,
@@ -271,19 +351,22 @@ export default function install(pi: ExtensionAPI) {
     if (event.reason === "manual") ctx.ui.notify("Antigravity manages its own conversation context; Pi compaction is skipped for Antigravity ACP.", "info");
     return { cancel: true };
   });
+  pi.on("session_before_tree", (_event, ctx) => {
+    if (!retainedRecoveryQueue(ctx)) return;
+    ctx.ui.notify("Send the queued messages on the original Antigravity model or clear the queue before changing branches.", "warning");
+    return { cancel: true };
+  });
   pi.on("session_tree", async () => {
-    requeueing = [];
     allowedExtensionInputs = [];
-    clearTurn();
+    resetScopedState();
     await closeConversation();
   });
   pi.on("session_shutdown", async () => {
-    input = pending = dispatch = undefined;
-    requeueing = [];
+    resetScopedState();
     await closeConversation();
   });
 
-  pi.registerTool<typeof turnParams, { checkpoint: boolean; nestedCalls?: NestedCallRecord[]; acpActivity?: AcpActivity[]; acpReply?: boolean }>({
+  pi.registerTool<typeof turnParams, { checkpoint: boolean; nestedCalls?: NestedCallRecord[]; acpActivity?: AcpActivity[]; acpReply?: boolean; acpMetrics?: TurnMetrics }>({
     name: TURN_TOOL,
     label: "Antigravity ACP",
     description: "Internal transport for one user turn in the selected Antigravity ACP session.",
@@ -306,9 +389,11 @@ export default function install(pi: ExtensionAPI) {
     async execute(toolCallId, { ticket }, signal, onUpdate, ctx) {
       const current = dispatch;
       const activity = new TurnActivity(ctx.cwd);
-      const result = (text: string, isError = false, checkpoint = false, nestedCalls?: NestedCallRecord[], partial?: { reply: boolean }) => ({
+      let authRetries = 0;
+      let priorAuthMs = 0;
+      const result = (text: string, isError = false, checkpoint = false, nestedCalls?: NestedCallRecord[], partial?: { reply: boolean }, metrics?: TurnMetrics) => ({
         content: [{ type: "text" as const, text }],
-        details: { checkpoint, acpActivity: activity.snapshot(!partial), ...(partial?.reply ? { acpReply: true } : {}), ...(nestedCalls?.length ? { nestedCalls } : {}) },
+        details: { checkpoint, acpActivity: activity.snapshot(!partial), ...(partial?.reply ? { acpReply: true } : {}), ...(nestedCalls?.length ? { nestedCalls } : {}), ...(metrics ? { acpMetrics: authRetries ? { ...metrics, authRetries, priorAuthMs } : metrics } : {}) },
         isError,
         terminate: true,
       });
@@ -317,6 +402,13 @@ export default function install(pi: ExtensionAPI) {
         return result("ACP turn did not originate from the selected Antigravity session.", true);
       }
       dispatch = undefined;
+      activeDispatch = current;
+      const runSignal = signal ? AbortSignal.any([signal, current.cancellation.signal]) : current.cancellation.signal;
+      const ownsTurn = () => activeDispatch === current && isAntigravity(ctx.model) && matchesThread(current.prompt, ctx);
+      const checkScope = () => {
+        runSignal.throwIfAborted();
+        if (!ownsTurn()) throw new Error("Antigravity turn no longer belongs to the selected thread and model.");
+      };
       try {
         const active = pi.getActiveTools().filter(name => name !== TURN_TOOL);
         const plan = planTools(ctx, pi.getAllTools(), active);
@@ -326,18 +418,6 @@ export default function install(pi: ExtensionAPI) {
         const serverInstructions = mcpInstructions(plan);
         const scope = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
         const config = hash(JSON.stringify([instructions, plan.tools, serverInstructions]));
-        // Changed instructions or tools reopen the same native conversation (session/resume
-        // applies the new prompt extension and MCP servers); a new Pi thread or cwd starts fresh.
-        if (conversation?.scope !== scope || conversation.config !== config || !conversation.lastTicket || !completedDispatch(ctx.sessionManager, conversation.lastTicket)) {
-          await closeConversation();
-          signal?.throwIfAborted();
-          const link = resumeLink(ctx.sessionManager, scope);
-          try { conversation = { scope, config, session: new AntigravitySession(ctx.cwd, plan.tools, instructions, link?.previous, serverInstructions, { worker, active }), link }; }
-          catch (error) { link?.close(); throw error; }
-          if (!worker && !link?.previous && ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "toolUse")) {
-            ctx.ui.notify("Starting a new Antigravity conversation: no compatible native session is linked to this Pi branch. Earlier Pi history is not sent.", "info");
-          }
-        }
         const trimmedPrompt = current.prompt.text.trim().slice(0, 2_000);
         const forwarded = worker ? [] : pendingNotices(ctx.sessionManager.getBranch()).filter(notice => notice !== trimmedPrompt);
         const preface = forwarded.length
@@ -345,27 +425,76 @@ export default function install(pi: ExtensionAPI) {
           : "";
         const text = `${preface}${current.prompt.text}`;
         const prompt: (TextContent | ImageContent)[] = [...(text ? [{ type: "text" as const, text }] : []), ...(current.prompt.images ?? [])];
-        onUpdate?.(result("Waiting for Antigravity…"));
-        const live = conversation;
-        const answer = await live.session.prompt(model.id, current.effort, prompt, ctx, signal,
-          (text, reply) => onUpdate?.(result(text, false, false, undefined, { reply })), id => {
-            live.link?.bind(id, ticket);
-            live.lastTicket = ticket;
-          }, activity);
+        const send = async () => {
+          checkScope();
+          // Changes to instructions or tools reopen the linked native conversation with the new configuration.
+          if (conversation?.scope !== scope || conversation.closing || conversation.session.isClosing || conversation.config !== config || !conversation.lastTicket || !completedDispatch(ctx.sessionManager, conversation.lastTicket)) {
+            await closeConversation();
+            checkScope();
+            const link = resumeLink(ctx.sessionManager, scope);
+            try { conversation = { scope, config, session: new AntigravitySession(ctx.cwd, plan.tools, instructions, link?.previous, serverInstructions, { worker, active }), link }; }
+            catch (error) { link?.close(); throw error; }
+            if (!authRetries && !worker && !link?.previous && ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "toolUse")) {
+              ctx.ui.notify("Starting a new Antigravity conversation: no compatible native session is linked to this Pi branch. Earlier Pi history is not sent.", "info");
+            }
+          }
+          onUpdate?.(result("Waiting for Antigravity…"));
+          checkScope();
+          const live = conversation;
+          return live.session.prompt(model.id, current.effort, prompt, ctx, runSignal,
+            (text, reply) => onUpdate?.(result(text, false, false, undefined, { reply })), id => {
+              live.link?.bind(id, ticket);
+              live.lastTicket = ticket;
+            }, activity, size => {
+              if (ctx.model === model && ownsTurn()) applyLiveWindow(model, size);
+            });
+        };
+        let answer: Awaited<ReturnType<typeof send>>;
+        for (;;) {
+          try { answer = await send(); break; }
+          catch (error) {
+            if (!(error instanceof TurnError) || !error.authRetryable || !current.userRequest || !leadHost(ctx) || !ownsTurn() || runSignal.aborted) throw error;
+            recoveryQueueScope = { model: current.prompt.model, session: current.prompt.session };
+            try { await closeConversation(); } catch { throw error; }
+            if (!ownsTurn() || runSignal.aborted) throw error;
+            if (authRetries === 0) {
+              onUpdate?.(result("Antigravity authentication failed before sending the request. Retrying once…"));
+              try { await delay(500, undefined, { signal: runSignal }); } catch { throw error; }
+            } else {
+              const message = "Antigravity could not authenticate. Sign in with agy, then choose Retry to send the original request.";
+              onUpdate?.(result(message));
+              const choice = await ctx.ui.select(message, ["Cancel", "Retry"], { signal: runSignal });
+              if (choice !== "Retry") throw error;
+            }
+            if (!ownsTurn() || runSignal.aborted) throw error;
+            authRetries++;
+            priorAuthMs += error.metrics?.elapsedMs ?? 0;
+          }
+        }
         const nestedCalls = (answer.calls ?? []).map(call => ({ ...call, id: `${ticket}/${call.id}` }));
         if (answer.checkpoint) {
           try { await closeConversation(); }
-          catch (error) { return result(`${answer.text}\nACP cleanup: ${error instanceof Error ? error.message : String(error)}`, true, true, nestedCalls); }
-          return result(answer.text, answer.isError, true, nestedCalls);
+          catch (error) { return result(`${answer.text}\nACP cleanup: ${error instanceof Error ? error.message : String(error)}`, true, true, nestedCalls, undefined, answer.metrics); }
+          return result(answer.text, answer.isError, true, nestedCalls, undefined, answer.metrics);
         }
         completed = { ticket, answer: answer.text || "Antigravity completed the turn without a text response.", usage: answer.usage, model: model.id, session: current.prompt.session };
-        return { ...result("Antigravity finished its turn.", false, false, nestedCalls), terminate: false };
+        return { ...result("Antigravity finished its turn.", false, false, nestedCalls, undefined, answer.metrics), terminate: false };
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        const nestedCalls = error instanceof TurnError ? error.calls.map(call => ({ ...call, id: `${ticket}/${call.id}` })) : undefined;
-        const partial = error instanceof TurnError && error.partialReply ? `${error.partialReply}\n\n[${reason}]` : reason;
-        try { await closeConversation(); } catch (cleanup) { return result(`${partial}\nACP cleanup: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, true, false, nestedCalls); }
-        return result(partial, true, false, nestedCalls);
+        const failure = error instanceof TurnError ? error : undefined;
+        const reason = runSignal.aborted && (failure?.authRetryable || error === runSignal.reason)
+          ? "Antigravity turn was cancelled."
+          : error instanceof Error ? error.message : String(error);
+        const nestedCalls = failure?.calls.map(call => ({ ...call, id: `${ticket}/${call.id}` }));
+        let text = failure?.partialReply ? `${failure.partialReply}\n\n[${reason}]` : reason;
+        try { await closeConversation(); } catch (cleanup) {
+          if (cleanup !== error) text += `\nACP cleanup: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+        }
+        const receipt = result(text, true, false, nestedCalls, undefined, failure?.metrics);
+        // Let an aborted Pi request observe cancellation before it drains follow-ups.
+        const queuePinnedHere = recoveryQueueScope?.session === current.prompt.session && recoveryQueueScope.model === current.prompt.model;
+        return queuePinnedHere && signal?.aborted ? { ...receipt, terminate: false } : receipt;
+      } finally {
+        if (activeDispatch === current) activeDispatch = undefined;
       }
     },
   });
@@ -418,7 +547,15 @@ export default function install(pi: ExtensionAPI) {
         if (getCurrentTools(context.messages)?.some(tool => tool.name === TURN_TOOL && tool.description === `Client dispatch ${prompt.ticket}`)) {
           pending = undefined;
           const ticket = prompt.ticket;
-          dispatch = { ticket, prompt, effort: model.reasoning ? options?.reasoning : undefined };
+          const previous = interrupted?.session === prompt.session && interrupted.model === model.id ? interrupted : undefined;
+          interrupted = undefined;
+          const request = redirectedPrompt(previous, prompt);
+          const cancellation = new AbortController();
+          if (prompt.cancelBeforeDispatch) {
+            interrupted = request;
+            cancellation.abort();
+          }
+          dispatch = { ticket, prompt: request, userRequest: prompt.userRequest, effort: model.reasoning ? options?.reasoning : undefined, cancellation };
           output.content.push({ type: "toolCall", id: ticket, name: TURN_TOOL, arguments: { ticket } });
           output.stopReason = "toolUse";
         } else {

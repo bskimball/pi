@@ -301,7 +301,7 @@ export default function (pi: ExtensionAPI): void {
     async execute(
       _toolCallId: string,
       params: WriteParams,
-      _signal: AbortSignal | undefined,
+      signal: AbortSignal | undefined,
       _onUpdate: unknown,
       ctx: ExtensionContext,
     ) {
@@ -414,8 +414,9 @@ export default function (pi: ExtensionAPI): void {
             scope === "project"
               ? `Write project prompt "${title}" into continual memory for this project?`
               : `Write global prompt "${title}" into continual memory for all future sessions?`,
+            { signal },
           );
-          if (!ok) {
+          if (!ok || signal?.aborted) {
             const message = `${scope === "project" ? "Project" : "Global"} prompt write cancelled by user.`;
             return textResult(message, true, { message });
           }

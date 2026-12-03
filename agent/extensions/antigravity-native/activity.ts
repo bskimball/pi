@@ -40,9 +40,12 @@ function summarizeTodos(todos: unknown): string {
 /** Display-only, per prompt. Never sends calls to Pi or results to agy. */
 export class TurnActivity {
   private readonly rows = new Map<string, AcpActivity>();
+  private readonly nativeIds = new Set<string>();
   private nativeSeq = 0;
 
   constructor(private readonly cwd?: string) {}
+
+  get nativeCalls() { return this.nativeIds.size; }
 
   static fromReceipts(calls: readonly { name: string; args: Record<string, unknown>; isError: boolean; durationMs?: number }[] = []) {
     const history = new TurnActivity();
@@ -70,6 +73,7 @@ export class TurnActivity {
     // agy also reports the outer MCP invocation. The real Pi execution has its own row.
     const bridged = /^(?:Run\s+)?mcp_pi_(\S+)$/i.exec(rawTitle)?.[1];
     if (bridged && tools.has(bridged)) return;
+    if (update.sessionUpdate === "tool_call") this.nativeIds.add(id);
     if (!old && !rawTitle && update.sessionUpdate === "tool_call_update") return;
     const name = inline(update.kind) || old?.name || "tool";
     const raw = update.rawInput as Record<string, unknown> | undefined;

@@ -31,7 +31,7 @@ after(() => {
 type Handler = (...args: any[]) => any;
 type Tool = { execute: (...args: any[]) => Promise<any> };
 
-function context(cwd: string, branch: any[] = [], confirm = async () => true) {
+function context(cwd: string, branch: any[] = [], confirm: (_title: string, _message: string, options?: { signal?: AbortSignal }) => Promise<boolean> = async () => true) {
   return {
     cwd,
     hasUI: true,
@@ -295,6 +295,15 @@ test("project prompt writes require and honor interactive confirmation", async (
   assert.equal(denied.isError, true);
   assert.match(text(denied), /Project prompt write cancelled/);
   assert.equal(calls, 1);
+  const controller = new AbortController();
+  const interrupted = await tools.memory_write.execute("call", {
+    action: "create", scope: "project", kind: "prompt", title: "Policy", content: "advisory",
+  }, controller.signal, undefined, context(cwd, [], async (_title, _message, options) => {
+    assert.equal(options?.signal, controller.signal);
+    controller.abort();
+    return true;
+  }));
+  assert.equal(interrupted.isError, true, "confirmation arriving after steering must not write");
   const headless = context(cwd);
   headless.hasUI = false;
   const noninteractive = await execute(tools.memory_write, {

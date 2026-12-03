@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { rmSync, mkdtempSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { DefaultResourceLoader, initTheme, SessionManager, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { ImageContent, Model } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { completedDispatch, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
 import { AntigravitySession, compactNestedArgs, compactNestedDetails, compactTool, deniedKind, planTools, TurnError } from "../antigravity-native/delegate.ts";
 import installAntigravity from "../antigravity-native/index.ts";
@@ -143,6 +144,7 @@ test("ACP activity keeps concurrent actions distinct without exposing file outpu
   assert.equal(cwdActivity.snapshot()[0]?.title, "agent/SYSTEM.md");
   for (let i = 0; i < 100; i++) native(String(i), `File ${i}`, "completed");
   assert.equal(activity.snapshot().length, 64);
+  assert.equal(activity.nativeCalls, 102, "full counter excludes the duplicate MCP projection");
   assert.equal(activity.snapshot().at(-1)?.title, "99");
 });
 
@@ -255,8 +257,6 @@ test("mid-turn follow-ups use Pi's delivered payload after a checkpoint and afte
     let activeTools = ["bash"];
     let registeredTool: any;
     let registeredProvider: any;
-    const sentUserMessages: Array<{ content: unknown; options: unknown }> = [];
-    const notices: string[] = [];
     let nativeTurns = 0;
     const native = t.mock.method(AntigravitySession.prototype, "prompt", async (..._args: Parameters<AntigravitySession["prompt"]>) =>
       ++nativeTurns === 1 ? { text: "Paused", checkpoint: true } : { text: "Done" });
@@ -273,15 +273,7 @@ test("mid-turn follow-ups use Pi's delivered payload after a checkpoint and afte
       getActiveTools: () => [...activeTools],
       setActiveTools: (names: string[]) => { activeTools = [...names]; },
       getAllTools: () => [],
-      sendUserMessage(content: unknown, options: unknown) {
-        sentUserMessages.push({ content, options });
-        const text = typeof content === "string"
-          ? content
-          : (content as Array<{ type: string; text?: string }>).filter(p => p.type === "text").map(p => p.text ?? "").join("\n");
-        for (const fn of handlers.get("input") ?? []) {
-          fn({ text, source: "extension", streamingBehavior: "followUp" }, ctx);
-        }
-      },
+      registerCommand() {},
     } as any;
 
     const ctx = {
@@ -291,7 +283,7 @@ test("mid-turn follow-ups use Pi's delivered payload after a checkpoint and afte
       model: { provider: "agy-acp", id: "gemini-4-neon", api: "antigravity-agent-session", reasoning: true },
       tools: [],
       sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => undefined, getBranch: () => [] },
-      ui: { notify: (msg: string) => notices.push(msg) },
+      ui: { notify() {} },
     } as any;
 
     installAntigravity(api);
@@ -347,36 +339,258 @@ test("mid-turn follow-ups use Pi's delivered payload after a checkpoint and afte
     assert.equal(msg2.stopReason, "toolUse");
     const ticket2 = msg2.content[0].id as string;
 
-    assert.deepEqual(emit("input", { text: "steered follow-up", source: "rpc", streamingBehavior: "steer" }), { action: "handled" });
-    assert.equal(sentUserMessages.length, 1);
-    assert.deepEqual(sentUserMessages[0]!.options, { deliverAs: "followUp", expandPromptTemplates: true });
-    assert.ok(notices.some(n => n.includes("queued your message")));
+    assert.equal(emit("input", { text: "normal follow-up", source: "rpc", streamingBehavior: "followUp" }), undefined);
 
     const secondResult = await registeredTool.execute(ticket2, { ticket: ticket2 }, undefined, undefined, ctx);
     assert.deepEqual(native.mock.calls[1]!.arguments[2], [{ type: "text", text: "replacement" }]);
     assert.equal(secondResult.terminate, false);
     const receipt = { ...secondResult, role: "toolResult", toolName: "antigravity_acp_turn", toolCallId: ticket2 };
     emit("turn_end", { message: msg2, toolResults: [receipt] });
-    assert.deepEqual(registeredTool.prepareLoadout().hiddenDeclarations, ["antigravity_acp_turn"]);
+    const thirdDesc = registeredTool.prepareLoadout().descriptions.antigravity_acp_turn as string;
+    assert.notEqual(thirdDesc, secondDesc);
     const reply = await registeredProvider.streamSimple(ctx.model, { messages: [receipt] }, { sessionId: "sess-1" }).result();
     assert.equal(reply.stopReason, "stop");
     emit("turn_end", { message: reply, toolResults: [] });
-    const thirdDesc = registeredTool.prepareLoadout().descriptions.antigravity_acp_turn as string;
-    assert.notEqual(thirdDesc, secondDesc);
+    assert.equal(registeredTool.prepareLoadout().descriptions.antigravity_acp_turn, thirdDesc);
     const system = { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: thirdDesc, parameters: { type: "object" } }] };
     const stale = await registeredProvider.streamSimple(ctx.model, { messages: [system] }, { sessionId: "sess-1" }).result();
     assert.equal(stale.stopReason, "error", "A prepared ticket cannot dispatch without a delivered user message");
-    const user = { role: "user", content: [{ type: "text", text: "steered follow-up" }], timestamp: 300 };
+    const user = { role: "user", content: [{ type: "text", text: "normal follow-up" }], timestamp: 300 };
     emit("message_start", { message: user });
     const third = await registeredProvider.streamSimple(ctx.model, { messages: [system, user] }, { sessionId: "sess-1" }).result();
     assert.equal(third.stopReason, "toolUse");
     const ticket3 = third.content[0].id as string;
     await registeredTool.execute(ticket3, { ticket: ticket3 }, undefined, undefined, ctx);
-    assert.deepEqual(native.mock.calls[2]!.arguments[2], [{ type: "text", text: "steered follow-up" }]);
+    assert.deepEqual(native.mock.calls[2]!.arguments[2], [{ type: "text", text: "normal follow-up" }]);
     await emit("session_shutdown", {});
   } finally {
     if (originalSubagent === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = originalSubagent;
     if (originalApex === undefined) delete process.env.GOOEYPI_MANAGES_ASK_USER; else process.env.GOOEYPI_MANAGES_ASK_USER = originalApex;
+  }
+});
+
+test("Pi retries only pre-dispatch ACP auth failures, with Retry/Cancel, without changing thinking or clearing queues", { timeout: 15_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-agy-rpc-"));
+  const originalApex = process.env.GOOEYPI_MANAGES_ASK_USER;
+  process.env.GOOEYPI_MANAGES_ASK_USER = "1";
+  const settingsManager = SettingsManager.inMemory();
+  settingsManager.setImageAutoResize(false);
+  const model: Model<"antigravity-agent-session"> = {
+    id: "gemini-4-neon", name: "Gemini", api: "antigravity-agent-session", provider: "agy-acp", baseUrl: "acp://local",
+    input: ["text", "image"], reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const image: ImageContent = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/6XcAAAAASUVORK5CYII=" };
+  let onSuccessfulDispatch: (() => Promise<void>) | undefined;
+  const loader = new DefaultResourceLoader({
+    cwd: root, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
+    extensionFactories: [installAntigravity, pi => {
+      pi.on("tool_execution_end", async event => {
+        if (event.toolName === "antigravity_acp_turn" && !event.isError) await onSuccessfulDispatch?.();
+      });
+    }],
+  });
+  const signal = () => {
+    let done!: () => void;
+    const promise = new Promise<void>(resolve => { done = resolve; });
+    return { promise, resolve: done };
+  };
+  const dialogOpened = signal();
+  const chooseRetry = signal();
+  const steerAtDialog = signal();
+  const lateRetry = signal();
+  const switchAtDialog = signal();
+  const replyAfterSwitch = signal();
+  const newTurnWithRetainedQueue = signal();
+  const retryStarted = signal();
+  const cleanupStarted = signal();
+  const finishCleanup = signal();
+  const redirected = signal();
+  let abortObserved = false;
+  let calls = 0;
+  let dialogs = 0;
+  const usage = { input: 300, output: 40, cacheRead: 0, cacheWrite: 0, total: 340, context: 423_230, contextSize: 512_000 };
+  const metrics = { elapsedMs: 35, openMs: 3, promptMs: 28, firstAgentChunkMs: 11, nativeCalls: 81, piCalls: 75, piToolMs: 2, usageUpdates: 4, contextEnd: 423_230, contextWindow: 512_000 };
+  const native = t.mock.method(AntigravitySession.prototype, "prompt", async (...args: Parameters<AntigravitySession["prompt"]>) => {
+    calls++;
+    if ([1, 2, 8, 10, 11, 12, 13, 14, 16, 17, 19].includes(calls)) {
+      throw new TurnError("Antigravity authentication is required.", { calls: [], partialReply: "", cancelled: false, authRetryable: calls !== 10, metrics });
+    }
+    if (calls === 20) {
+      newTurnWithRetainedQueue.resolve();
+      await new Promise<void>(resolve => args[4]!.addEventListener("abort", () => resolve(), { once: true }));
+      throw new TurnError("Antigravity turn was cancelled.", { calls: [], partialReply: "", cancelled: true, metrics });
+    }
+    if (calls === 3) {
+      retryStarted.resolve();
+      await new Promise<void>(resolve => args[4]!.addEventListener("abort", () => { abortObserved = true; resolve(); }, { once: true }));
+      throw new TurnError("Antigravity turn was cancelled.", { calls: [], partialReply: "Partial work", cancelled: true, metrics });
+    }
+    args[8]?.(512_000);
+    redirected.resolve();
+    return { text: "Redirect delivered.", usage, metrics };
+  });
+  const close = AntigravitySession.prototype.close;
+  t.mock.method(AntigravitySession.prototype, "close", async function (this: AntigravitySession) {
+    if (calls === 3) {
+      cleanupStarted.resolve();
+      await finishCleanup.promise;
+    }
+    return close.call(this);
+  });
+  try {
+    await loader.reload();
+    const modelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(root, "auth.json"), refreshOnCreate: false });
+    const { session } = await createAgentSession({ cwd: root, agentDir: root, settingsManager, modelRuntime, model, thinkingLevel: "high", sessionManager: SessionManager.inMemory(root), resourceLoader: loader, noTools: "builtin" });
+    try {
+      const notices: string[] = [];
+      let preserveQueueOnAbort = false;
+      const uiContext = {
+        notify: (msg: string) => notices.push(msg),
+        select: async (title: string, options: string[], opts: { signal: AbortSignal }) => {
+          assert.match(title, /Sign in with agy/);
+          assert.deepEqual(options, ["Cancel", "Retry"]);
+          assert.equal(opts.signal.aborted, false);
+          if (++dialogs === 2) return "Cancel";
+          if (dialogs === 3) {
+            steerAtDialog.resolve();
+            await lateRetry.promise;
+            assert.ok(opts.signal.aborted, "steering cancels the pending Retry action");
+          } else if (dialogs === 4) {
+            switchAtDialog.resolve();
+            await replyAfterSwitch.promise;
+            assert.ok(opts.signal.aborted, "switching models cancels the pending Retry action");
+          } else {
+            dialogOpened.resolve();
+            await chooseRetry.promise;
+          }
+          return "Retry";
+        },
+      };
+      await session.bindExtensions({ mode: "tui", abortHandler: () => {
+        if (!preserveQueueOnAbort) session.clearQueue();
+        void session.abort();
+      }, uiContext: uiContext as never, onError: error => notices.push(error.error) });
+      const run = session.prompt("Original bug report", { images: [image] });
+      await Promise.race([dialogOpened.promise, run.then(() => assert.fail(`Expected a Retry action after two auth failures: ${notices.join("; ")}`))]);
+      assert.equal(calls, 2, "after one automatic retry, wait for the user");
+      assert.notEqual(native.mock.calls[0]!.this, native.mock.calls[1]!.this, "automatic retry starts a fresh ACP transport");
+      assert.deepEqual(native.mock.calls[1]!.arguments[2], [{ type: "text", text: "Original bug report" }, image], "automatic retry preserves text and images");
+      assert.deepEqual(native.mock.calls[1]!.arguments[2], native.mock.calls[0]!.arguments[2]);
+      chooseRetry.resolve();
+      await retryStarted.promise;
+      assert.deepEqual(native.mock.calls[2]!.arguments[2], native.mock.calls[0]!.arguments[2], "Retry action preserves the same request");
+      assert.deepEqual(session.state.messages.filter(m => m.role === "user").map(m => m.content), [native.mock.calls[0]!.arguments[2]], "retries stay inside the turn, not the transcript");
+      assert.equal(await session.followUp("Then summarize", [image]), "queued");
+      assert.equal(abortObserved, false, "a normal follow-up does not interrupt the retry");
+      assert.equal(await session.steer("Use a machinist now"), "queued");
+      await cleanupStarted.promise;
+      assert.equal(abortObserved, true);
+      assert.equal(calls, 3, "redirect waits for cancellation cleanup, not for the original answer");
+      finishCleanup.resolve();
+      await redirected.promise;
+      await run;
+      assert.equal(calls, 5);
+      assert.deepEqual(native.mock.calls[4]!.arguments[2], [{ type: "text", text: "Then summarize" }, ...native.mock.calls[0]!.arguments[2].slice(1)]);
+      assert.match((native.mock.calls[3]!.arguments[2][0] as { text: string }).text, /Interrupted request:\nOriginal bug report[\s\S]+Latest user direction \(takes precedence\):\nUse a machinist now/);
+      assert.deepEqual(native.mock.calls[3]!.arguments[2].slice(1), native.mock.calls[1]!.arguments[2].slice(1));
+      assert.equal(native.mock.calls[3]!.arguments[1], "high");
+      assert.equal(session.thinkingLevel, "high");
+      assert.deepEqual(session.getContextUsage(), { tokens: 423_230, contextWindow: 512_000, percent: 423_230 / 512_000 * 100 });
+      const finalReceipt = session.sessionManager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "toolResult").at(-1);
+      assert.ok(finalReceipt?.type === "message" && finalReceipt.message.role === "toolResult");
+      assert.deepEqual((finalReceipt.message.details as { acpMetrics?: unknown })?.acpMetrics, metrics);
+      assert.ok(notices.some(n => n.includes("Stopping the active Antigravity turn")));
+      onSuccessfulDispatch = async () => {
+        onSuccessfulDispatch = undefined;
+        assert.equal(await session.steer("Direction after ACP has answered"), "queued");
+      };
+      await session.prompt("Complete this normally");
+      assert.equal(calls, 7, "Pi must dispatch a steer delivered during the preceding answer");
+      assert.deepEqual(native.mock.calls[6]!.arguments[2], [{ type: "text", text: "Direction after ACP has answered" }]);
+      await session.prompt("Recover automatically");
+      assert.equal(calls, 9);
+      assert.equal(dialogs, 1, "successful automatic retry does not open a dialog");
+      const automaticReceipt = session.sessionManager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "toolResult").at(-1);
+      assert.ok(automaticReceipt?.type === "message" && automaticReceipt.message.role === "toolResult");
+      assert.deepEqual((automaticReceipt.message.details as { acpMetrics?: unknown })?.acpMetrics, { ...metrics, authRetries: 1, priorAuthMs: metrics.elapsedMs });
+      await session.prompt("Auth error after dispatch");
+      assert.equal(calls, 10, "a dispatched request is never replayed");
+      assert.equal(dialogs, 1);
+      await session.prompt("Dismiss auth retry");
+      assert.equal(calls, 12, "Cancel stops recovery after the automatic retry");
+      assert.equal(dialogs, 2);
+      const waitingForSignIn = session.prompt("Steer instead of retrying");
+      await Promise.race([steerAtDialog.promise, waitingForSignIn.then(() => assert.fail("Expected a Retry action before steering"))]);
+      assert.equal(await session.steer("Do this instead"), "queued");
+      lateRetry.resolve();
+      await waitingForSignIn;
+      assert.equal(calls, 15, "a late Retry response cannot replay the cancelled turn");
+      assert.match((native.mock.calls[14]!.arguments[2][0] as { text: string }).text, /Latest user direction \(takes precedence\):\nDo this instead$/);
+      // Managed RPC can leave aborted messages in the queue. Keep those messages but do not send them to B.
+      preserveQueueOnAbort = true;
+      const earlierLeaf = session.sessionManager.getLeafId()!;
+      const switching = session.prompt("Switch models during recovery");
+      await Promise.race([switchAtDialog.promise, switching.then(() => assert.fail("Expected a Retry action before switching models"))]);
+      assert.equal(await session.followUp("Queue belongs to A", [image]), "queued");
+      await session.setModel({ ...model, id: "model-b", contextWindow: 1_048_576 });
+      replyAfterSwitch.resolve();
+      await switching;
+      assert.equal(calls, 17, "neither retry nor queued work may cross to B");
+      assert.deepEqual(session.getFollowUpMessages(), ["Queue belongs to A"]);
+      await session.prompt("Try B with A's queue still present");
+      assert.equal(calls, 17);
+      assert.ok(notices.some(n => n.includes("Queued messages belong to the previous Antigravity model")));
+      await session.setModel(model);
+      const recoveryLeaf = session.sessionManager.getLeafId();
+      assert.equal((await session.navigateTree(earlierLeaf)).cancelled, true, "restoring A must not let its queued work cross branches");
+      assert.equal(session.sessionManager.getLeafId(), recoveryLeaf);
+      assert.deepEqual(session.getFollowUpMessages(), ["Queue belongs to A"]);
+      session.clearQueue();
+      assert.equal((await session.navigateTree(earlierLeaf)).cancelled, false, "the retained queue was the only navigation blocker");
+      await session.setModel({ ...model, id: "model-b", contextWindow: 1_048_576 });
+      await session.prompt("New request for B");
+      assert.equal(calls, 18);
+      assert.equal(native.mock.calls[17]!.arguments[0], "model-b");
+      assert.deepEqual(native.mock.calls[17]!.arguments[2], [{ type: "text", text: "New request for B" }]);
+      const backoff = signal();
+      const unsubscribe = session.subscribe(event => {
+        if (event.type === "tool_execution_update" && event.toolName === "antigravity_acp_turn"
+          && event.partialResult.content.some((part: { type: string; text?: string }) => part.type === "text" && part.text?.includes("Retrying once"))) backoff.resolve();
+      });
+      try {
+        const stopping = session.prompt("Stop during backoff");
+        await Promise.race([backoff.promise, stopping.then(() => assert.fail("Expected an automatic retry backoff"))]);
+        assert.equal(await session.followUp("Retain after stop", [image]), "queued");
+        await session.abort();
+        await stopping;
+        assert.equal(calls, 19, "Stop must cancel the automatic retry during backoff");
+        assert.equal(dialogs, 4);
+        assert.deepEqual(session.getFollowUpMessages(), ["Retain after stop"]);
+        assert.equal((await session.navigateTree(earlierLeaf)).cancelled, true, "Stop on the same model also protects the retained queue");
+        const resuming = session.prompt("Continue on the original model");
+        await Promise.race([newTurnWithRetainedQueue.promise, resuming.then(() => assert.fail("Expected a new request on the original model"))]);
+        await session.setModel(model);
+        await resuming;
+        assert.equal(calls, 20, "the queue is still pinned even when the current request did not fail auth");
+        assert.deepEqual(session.getFollowUpMessages(), ["Retain after stop"]);
+        session.clearQueue();
+      } finally {
+        unsubscribe();
+      }
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      assert.equal(session.getContextUsage()?.contextWindow, 1_048_576, "the live window is scoped to the open session");
+    } finally {
+      chooseRetry.resolve();
+      lateRetry.resolve();
+      replyAfterSwitch.resolve();
+      finishCleanup.resolve();
+      await session.abort();
+      session.dispose();
+    }
+  } finally {
+    if (originalApex === undefined) delete process.env.GOOEYPI_MANAGES_ASK_USER; else process.env.GOOEYPI_MANAGES_ASK_USER = originalApex;
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -465,6 +679,7 @@ test("settled workers, bg processes, /browser, /deploy, and TurnError partial re
       getActiveTools: () => [...activeTools],
       setActiveTools: (names: string[]) => { activeTools = [...names]; },
       getAllTools: () => [],
+      registerCommand() {},
       sendUserMessage() {},
     } as any;
     const ctx = {
