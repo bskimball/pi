@@ -151,7 +151,7 @@ export default function install(pi: ExtensionAPI) {
   let interrupted: Input | undefined;
   let liveWindow: { model: Model<any>; catalogWindow: number } | undefined;
   type Part = { stamp: number; text: string; images: ImageContent[]; noticeType?: string };
-  let pending: (Pick<Input, "model" | "session"> & { ticket: string; parts: Part[]; cancelBeforeDispatch?: boolean }) | undefined;
+  let pending: (Pick<Input, "model" | "session"> & { ticket: string; parts: Part[]; answeredSteer?: { ticket: string; stamp: number }; cancelBeforeDispatch?: boolean }) | undefined;
   let dispatch: Dispatch | undefined;
   let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string; closing?: Promise<void> } | undefined;
   let completed: { ticket: string; answer: string; usage?: TurnUsage; model: string; session: string } | undefined;
@@ -342,8 +342,11 @@ export default function install(pi: ExtensionAPI) {
     if (message.role === "user") {
       const forwarded = forwardedSteers.findIndex(steer => steer.confirmed && steer.text === text);
       if (forwarded >= 0) {
-        forwardedSteers.splice(forwarded, 1);
-        return; // The completed ACP turn already answered this steer.
+        const [steer] = forwardedSteers.splice(forwarded, 1);
+        // In one-at-a-time mode the first queued steer gets the native answer; Pi
+        // still requests a reply for each later steer that answer already covered.
+        if (!completed) pending.answeredSteer = { ticket: steer!.ticket, stamp: message.timestamp };
+        return;
       }
     }
     const images = Array.isArray(message.content)
@@ -610,10 +613,12 @@ export default function install(pi: ExtensionAPI) {
       };
       const prompt = pending;
       const active = isAntigravity(model) && !options?.disableContinuation && !options?.signal?.aborted && !!options?.sessionId;
-      const delivered = active && prompt && prompt.session === options!.sessionId && prompt.model === model.id
+      const scopedPrompt = active && prompt && prompt.session === options!.sessionId && prompt.model === model.id;
+      const delivered = scopedPrompt
         ? prompt.parts.filter((part, i) => context.messages.some(m => m.role === "user" && (part.noticeType
           ? Array.isArray(m.content) && m.content.length === 1 && m.content[0]?.type === "text" && m.content[0].text === `${prompt.ticket}/${i}`
           : m.timestamp === part.stamp))) : [];
+      const ack = scopedPrompt && prompt.answeredSteer;
       const receipt = completed && context.messages.find(m => m.role === "toolResult" && m.toolName === TURN_TOOL && m.toolCallId === completed!.ticket);
       if (active && completed?.session === options!.sessionId && completed?.model === model.id && receipt?.role === "toolResult" && (receipt.isError || (receipt.details as { checkpoint?: boolean } | undefined)?.checkpoint)) {
         completed = undefined;
@@ -628,10 +633,6 @@ export default function install(pi: ExtensionAPI) {
             totalTokens: usage.context ?? usage.total, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
         }
         output.content.push({ type: "text", text });
-        stream.push({ type: "start", partial: output });
-        stream.push({ type: "text_start", contentIndex: 0, partial: output });
-        stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
-        stream.push({ type: "text_end", contentIndex: 0, content: text, partial: output });
       } else if (prompt && delivered.length) {
         if (getCurrentTools(context.messages)?.some(tool => tool.name === TURN_TOOL && tool.description === `Client dispatch ${prompt.ticket}`)) {
           pending = undefined;
@@ -652,11 +653,24 @@ export default function install(pi: ExtensionAPI) {
           output.errorMessage = "This Pi tool policy does not allow the Antigravity ACP turn transport.";
           output.stopReason = "error";
         }
+      } else if (ack && !prompt.parts.length && context.messages.some(m => m.role === "user" && m.timestamp === ack.stamp) &&
+        context.messages.some(m => m.role === "toolResult" && m.toolName === TURN_TOOL && m.toolCallId === ack.ticket && !m.isError && !(m.details as { checkpoint?: boolean } | undefined)?.checkpoint) &&
+        getCurrentTools(context.messages)?.some(tool => tool.name === TURN_TOOL && tool.description === `Client dispatch ${prompt.ticket}`)) {
+        prompt.answeredSteer = undefined;
+        // The parent collects a worker's last nonempty reply as its report.
+        if (!worker) output.content.push({ type: "text", text: "This direction was sent to Antigravity during the preceding turn." });
       } else if (options?.signal?.aborted) {
         output.stopReason = "aborted";
       } else {
         output.stopReason = "error";
         output.errorMessage = "Antigravity ACP accepts direct conversation turns and Pi worker work orders only; it is not a Pi inference backend.";
+      }
+      const reply = output.content[0];
+      if (reply?.type === "text") {
+        stream.push({ type: "start", partial: output });
+        stream.push({ type: "text_start", contentIndex: 0, partial: output });
+        stream.push({ type: "text_delta", contentIndex: 0, delta: reply.text, partial: output });
+        stream.push({ type: "text_end", contentIndex: 0, content: reply.text, partial: output });
       }
       if (output.stopReason === "error" || output.stopReason === "aborted") stream.push({ type: "error", reason: output.stopReason, error: output });
       else stream.push({ type: "done", reason: output.stopReason === "toolUse" ? "toolUse" : "stop", message: output });

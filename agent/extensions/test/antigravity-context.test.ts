@@ -842,9 +842,22 @@ test("stopping an ACP turn cancels it natively and keeps the conversation open",
   await Promise.all([session.close(), lost.close()]);
 });
 
-test("Pi delivers steers, redirects and settled notices to the native conversation", { timeout: 15_000 }, async (t) => {
+for (const worker of [false, true]) test(worker ? "late steers preserve the ACP worker's final report" : "Pi delivers steers, redirects and settled notices to the native conversation", { timeout: 15_000 }, async (t) => {
+  let install = installAntigravity;
+  if (worker) {
+    const { PI_SUBAGENT, PI_SUBAGENT_AGENT } = process.env;
+    t.after(() => {
+      if (PI_SUBAGENT === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = PI_SUBAGENT;
+      if (PI_SUBAGENT_AGENT === undefined) delete process.env.PI_SUBAGENT_AGENT; else process.env.PI_SUBAGENT_AGENT = PI_SUBAGENT_AGENT;
+    });
+    process.env.PI_SUBAGENT = "1";
+    process.env.PI_SUBAGENT_AGENT = "scout";
+    install = (await import(new URL("../antigravity-native/index.ts?worker", import.meta.url).href)).default;
+  }
+  const source = worker ? "rpc" : "interactive";
   const root = mkdtempSync(join(tmpdir(), "pi-agy-steer-"));
   const settingsManager = SettingsManager.inMemory();
+  settingsManager.setSteeringMode("one-at-a-time");
   const model: Model<"antigravity-agent-session"> = {
     id: "gemini-4-neon", name: "Gemini", api: "antigravity-agent-session", provider: "agy-acp", baseUrl: "acp://local",
     input: ["text", "image"], reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536,
@@ -852,7 +865,7 @@ test("Pi delivers steers, redirects and settled notices to the native conversati
   };
   const loader = new DefaultResourceLoader({
     cwd: root, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
-    extensionFactories: [installAntigravity, pi => { pi.on("context", event => {
+    extensionFactories: [install, pi => { pi.on("context", event => {
       if (filterNotices) return { messages: event.messages.filter(m => m.role !== "custom" || m.customType !== "async-task-settled") };
     }); }],
   });
@@ -866,7 +879,8 @@ test("Pi delivers steers, redirects and settled notices to the native conversati
   t.mock.method(AntigravitySession.prototype, "steer", (blocks: unknown) => {
     if (!steerAccepts) return false;
     steered.push(blocks);
-    (steered.length === 1 ? steerArrived : lateSteer).open();
+    if (steered.length === 2) steerArrived.open();
+    if (steered.length === 3) lateSteer.open();
     return true;
   });
   const native = t.mock.method(AntigravitySession.prototype, "prompt", async function (this: AntigravitySession, ...args: Parameters<AntigravitySession["prompt"]>) {
@@ -875,7 +889,7 @@ test("Pi delivers steers, redirects and settled notices to the native conversati
     if (sessions.length === 1) {
       firstStarted.open();
       await steerArrived.promise;
-      return { text: "Did A, then B." };
+      return { text: "Did A with both directions." };
     }
     if (sessions.length === 2) {
       secondStarted.open();
@@ -895,19 +909,30 @@ test("Pi delivers steers, redirects and settled notices to the native conversati
     const { session } = await createAgentSession({ cwd: root, agentDir: root, settingsManager, modelRuntime, model, thinkingLevel: "high", sessionManager: SessionManager.inMemory(root), resourceLoader: loader, noTools: "builtin" });
     try {
       const notices: string[] = [];
-      await session.bindExtensions({ mode: "tui", abortHandler: () => { session.clearQueue(); void session.abort(); }, uiContext: { notify: (msg: string) => notices.push(msg) } as never, onError: error => notices.push(error.error) });
+      await session.bindExtensions({ mode: worker ? "rpc" : "tui", abortHandler: () => { session.clearQueue(); void session.abort(); }, uiContext: { notify: (msg: string) => notices.push(msg) } as never, onError: error => notices.push(error.error) });
       const userTexts = () => session.state.messages.filter(m => m.role === "user").map(m => (m.content as { type: string; text?: string }[]).map(part => part.text).join(""));
       const lastReply = () => { const last = session.state.messages.at(-1); return last?.role === "assistant" ? last.content.map(part => part.type === "text" ? part.text : "").join("") : undefined; };
 
-      const first = session.prompt("Do A");
+      const first = session.prompt("Do A", { source });
       await firstStarted.promise;
-      assert.equal(await session.steer("Also B"), "queued");
+      assert.equal(await session.steer("Also B", undefined, { source }), "queued");
+      assert.equal(await session.steer("Show previews", undefined, { source }), "queued");
       await first;
+      const acknowledgement = session.state.messages.at(-1);
+      assert.ok(acknowledgement?.role === "assistant" && acknowledgement.stopReason === "stop", "Pi must finish the late steer normally");
+      assert.equal(lastReply(), worker ? "" : "This direction was sent to Antigravity during the preceding turn.");
+      assert.equal(acknowledgement.usage.totalTokens, 0, "a local receipt must not report another native inference");
       assert.equal(native.mock.callCount(), 1, "the running ACP turn answers the steer; Pi does not dispatch it again");
-      assert.deepEqual(steered, [[{ type: "text", text: "Also B" }]]);
-      assert.deepEqual(userTexts(), ["Do A", "Also B"], "the steer stays in the Pi transcript");
-      assert.equal(lastReply(), "Did A, then B.");
+      assert.deepEqual(steered, [[{ type: "text", text: "Also B" }], [{ type: "text", text: "Show previews" }]]);
+      assert.deepEqual(userTexts(), ["Do A", "Also B", "Show previews"], "both steers stay in the Pi transcript");
+      assert.equal(session.state.messages.filter(m => m.role === "assistant" && m.content.some(p => p.type === "text" && p.text === "Did A with both directions.")).length, 1);
       assert.ok(notices.some(n => n.includes("Steering sent to Antigravity")));
+      if (worker) {
+        const visible = session.state.messages.flatMap(m => m.role === "assistant" ? m.content.flatMap(p => p.type === "text" && p.text ? [p.text] : []) : []);
+        assert.equal(visible.at(-1), "Did A with both directions.", "the parent's last nonempty text is the native report");
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        return;
+      }
 
       // A turn that cannot take steering is stopped natively; its conversation takes the redirect.
       steerAccepts = false;
