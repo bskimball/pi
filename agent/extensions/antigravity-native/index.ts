@@ -150,7 +150,8 @@ export default function install(pi: ExtensionAPI) {
   let recoveryQueueScope: Pick<Input, "model" | "session"> | undefined;
   let interrupted: Input | undefined;
   let liveWindow: { model: Model<any>; catalogWindow: number } | undefined;
-  let pending: (Input & { ticket: string; stamp?: number; userRequest?: boolean; cancelBeforeDispatch?: boolean }) | undefined;
+  type Part = { stamp: number; text: string; images: ImageContent[]; noticeType?: string };
+  let pending: (Pick<Input, "model" | "session"> & { ticket: string; parts: Part[]; cancelBeforeDispatch?: boolean }) | undefined;
   let dispatch: Dispatch | undefined;
   let conversation: { scope: string; config: string; session: AntigravitySession; link: ReturnType<typeof resumeLink>; lastTicket?: string; closing?: Promise<void> } | undefined;
   let completed: { ticket: string; answer: string; usage?: TurnUsage; model: string; session: string } | undefined;
@@ -307,7 +308,7 @@ export default function install(pi: ExtensionAPI) {
         interrupted = live.interrupted ? { ...redirectedPrompt(live.interrupted, live.prompt), delivered: live.prompt.delivered } : live.prompt;
         live.cancellation.abort();
         ctx.ui.notify("Stopping the active Antigravity turn to apply your steering. Use Follow up to wait instead.", "info");
-      } else if (!current && pending?.stamp !== undefined && matchesThread(pending, ctx)) {
+      } else if (!current && pending?.parts.length && matchesThread(pending, ctx)) {
         pending.cancelBeforeDispatch = true;
       }
       return; // Pi delivers this steer (including images and expanded templates) before follow-ups.
@@ -322,19 +323,18 @@ export default function install(pi: ExtensionAPI) {
     const submitted = input;
     clearTurn();
     if (!ctx.model || !isAntigravity(ctx.model) || !supportedHost(ctx)) return;
-    const customMsg = event.messageType === "custom" ? (event as { message?: { customType?: unknown } }).message : undefined;
-    const allowedCustom = !worker && typeof customMsg?.customType === "string" && ALLOWED_CUSTOM_TRIGGERS.has(customMsg.customType);
+    const allowedCustom = !worker && event.messageType === "custom" && ALLOWED_CUSTOM_TRIGGERS.has(event.message.customType);
     const allowedUser = event.messageType === "user" && submitted?.model === ctx.model.id && submitted.session === ctx.sessionManager.getSessionId();
     if (!allowedUser && !allowedCustom) return;
     skills = piSkills(event.systemPromptOptions?.skills, ctx.cwd);
-    pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: "", ticket: randomUUID() };
+    pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), parts: [], ticket: randomUUID() };
     armed = true;
     const active = pi.getActiveTools();
     if (!active.includes(TURN_TOOL)) pi.setActiveTools([...active, TURN_TOOL]);
   });
   pi.on("message_start", ({ message }) => {
     if (!pending) return;
-    const isCustom = message.role === "custom" && ALLOWED_CUSTOM_TRIGGERS.has((message as { customType?: string }).customType ?? "");
+    const isCustom = !worker && message.role === "custom" && ALLOWED_CUSTOM_TRIGGERS.has(message.customType);
     if (message.role !== "user" && !isCustom) return;
     const text = typeof message.content === "string"
       ? message.content
@@ -345,22 +345,33 @@ export default function install(pi: ExtensionAPI) {
         forwardedSteers.splice(forwarded, 1);
         return; // The completed ACP turn already answered this steer.
       }
-      pending.userRequest = true;
     }
     const images = Array.isArray(message.content)
       ? message.content.filter((part): part is ImageContent => part.type === "image")
       : [];
-    if (pending.stamp === undefined) {
-      pending.stamp = message.timestamp;
-      pending.text = text;
-      pending.images = images.length ? images : undefined;
-    } else {
-      // If Pi delivered the steer before the first ACP request, send both messages together.
-      if (message.role === "user") pending.cancelBeforeDispatch = false;
-      if (text) pending.text = pending.text ? `${pending.text}\n\n${text}` : text;
-      if (images.length) pending.images = [...(pending.images ?? []), ...images];
-      pending.stamp = message.timestamp;
-    }
+    if (pending.parts.length && message.role === "user") pending.cancelBeforeDispatch = false;
+    pending.parts.push({ stamp: message.timestamp, text, images, noticeType: isCustom ? message.customType : undefined });
+  });
+  // Pi gives a persisted custom notice a new timestamp, then projects it as an ordinary
+  // user message. Bind its receipt to the one-shot ticket before both pieces of identity are lost.
+  pi.on("message_end", ({ message }) => {
+    const part = pending?.parts.at(-1);
+    if (message.role !== "custom" || !pending || part?.noticeType !== message.customType || part.stamp !== message.timestamp) return;
+    if (message.details != null && (typeof message.details !== "object" || Array.isArray(message.details))) return;
+    return { message: { ...message, details: { ...message.details, acpDispatchTicket: pending.ticket, acpPart: pending.parts.length - 1 } } };
+  });
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    if (!pending?.parts.some(part => part.noticeType) || !isAntigravity(ctx.model) || !matchesThread(pending, ctx)) return;
+    const { ticket, parts } = pending;
+    // Only Pi's local dispatcher sees this marker. ACP receives the delivered input, never
+    // this projection, a ticket, or either timestamp. A filtered notice leaves no marker.
+    return { messages: messages.map(m => {
+      if (m.role !== "custom") return m;
+      const receipt = m.details as { acpDispatchTicket?: unknown; acpPart?: number } | undefined;
+      const i = receipt?.acpPart;
+      return receipt?.acpDispatchTicket === ticket && i !== undefined && parts[i]?.noticeType === m.customType
+        ? { ...m, content: `${ticket}/${i}` } : m;
+    }) };
   });
   pi.on("turn_end", (event, ctx) => {
     if (!armed || !ctx.model || !isAntigravity(ctx.model) || !supportedHost(ctx)) return;
@@ -369,7 +380,7 @@ export default function install(pi: ExtensionAPI) {
     if (pending) {
       // Pi can deliver a steer while we emit the preceding ACP answer. Its payload is already
       // captured; queue an empty continuation so that it gets a separate ACP request.
-      if (stopped && pending.stamp !== undefined) {
+      if (stopped && pending.parts.length) {
         pi.sendMessage({ customType: "antigravity_continue", content: [], display: false }, { deliverAs: "steer" });
       }
       return;
@@ -378,7 +389,7 @@ export default function install(pi: ExtensionAPI) {
     if (!stopped && !transportEnded) return;
     // Pi prepares the loadout before delivering queued messages. The ticket carries no
     // payload until Pi emits a user message, so withdrawn messages cannot leak into it.
-    pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), text: "", ticket: randomUUID() };
+    pending = { model: ctx.model.id, session: ctx.sessionManager.getSessionId(), parts: [], ticket: randomUUID() };
   });
   pi.on("agent_end", clearTurn);
   pi.on("agent_settled", (_event, ctx) => {
@@ -476,7 +487,7 @@ export default function install(pi: ExtensionAPI) {
         const scope = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
         const config = hash(JSON.stringify([instructions, plan.tools, serverInstructions]));
         const trimmedPrompt = current.prompt.text.trim().slice(0, 2_000);
-        const notices = worker ? [] : pendingNotices(ctx.sessionManager.getBranch()).filter(notice => notice !== trimmedPrompt);
+        const notices = worker ? [] : pendingNotices(ctx.sessionManager.getBranch(), ticket).filter(notice => notice !== trimmedPrompt);
         const preface = notices.length
           ? `<pi_notices>\nPi notices since your last turn (collect full worker results with task_wait or task_status):\n${notices.join("\n---\n")}\n</pi_notices>\n\n`
           : "";
@@ -599,6 +610,10 @@ export default function install(pi: ExtensionAPI) {
       };
       const prompt = pending;
       const active = isAntigravity(model) && !options?.disableContinuation && !options?.signal?.aborted && !!options?.sessionId;
+      const delivered = active && prompt && prompt.session === options!.sessionId && prompt.model === model.id
+        ? prompt.parts.filter((part, i) => context.messages.some(m => m.role === "user" && (part.noticeType
+          ? Array.isArray(m.content) && m.content.length === 1 && m.content[0]?.type === "text" && m.content[0].text === `${prompt.ticket}/${i}`
+          : m.timestamp === part.stamp))) : [];
       const receipt = completed && context.messages.find(m => m.role === "toolResult" && m.toolName === TURN_TOOL && m.toolCallId === completed!.ticket);
       if (active && completed?.session === options!.sessionId && completed?.model === model.id && receipt?.role === "toolResult" && (receipt.isError || (receipt.details as { checkpoint?: boolean } | undefined)?.checkpoint)) {
         completed = undefined;
@@ -617,19 +632,20 @@ export default function install(pi: ExtensionAPI) {
         stream.push({ type: "text_start", contentIndex: 0, partial: output });
         stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: output });
         stream.push({ type: "text_end", contentIndex: 0, content: text, partial: output });
-      } else if (active && prompt?.stamp !== undefined && prompt.model === model.id && prompt.session === options!.sessionId && context.messages.some(m => m.role === "user" && m.timestamp === prompt.stamp)) {
+      } else if (prompt && delivered.length) {
         if (getCurrentTools(context.messages)?.some(tool => tool.name === TURN_TOOL && tool.description === `Client dispatch ${prompt.ticket}`)) {
           pending = undefined;
           const ticket = prompt.ticket;
           const previous = interrupted?.session === prompt.session && interrupted.model === model.id ? interrupted : undefined;
           interrupted = undefined;
-          const request: Input = { model: prompt.model, session: prompt.session, text: prompt.text, images: prompt.images };
+          const images = delivered.flatMap(part => part.images);
+          const request: Input = { model: prompt.model, session: prompt.session, text: delivered.map(part => part.text).filter(Boolean).join("\n\n"), images: images.length ? images : undefined };
           const cancellation = new AbortController();
           if (prompt.cancelBeforeDispatch) {
             interrupted = previous ? { ...redirectedPrompt(previous, request), delivered: false } : request;
             cancellation.abort();
           }
-          dispatch = { ticket, prompt: request, interrupted: previous, userRequest: prompt.userRequest, effort: model.reasoning ? options?.reasoning : undefined, cancellation };
+          dispatch = { ticket, prompt: request, interrupted: previous, userRequest: delivered.some(part => !part.noticeType), effort: model.reasoning ? options?.reasoning : undefined, cancellation };
           output.content.push({ type: "toolCall", id: ticket, name: TURN_TOOL, arguments: { ticket } });
           output.stopReason = "toolUse";
         } else {

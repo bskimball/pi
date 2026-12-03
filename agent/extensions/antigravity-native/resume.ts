@@ -21,7 +21,7 @@ const NOTICE_TYPES = new Set(["async-task-settled", "async-task-recovery", "bg-p
  * first Antigravity turn, since the previous model's last answer). Antigravity never sees Pi's
  * transcript, so these are the only way it learns that background workers settled.
  */
-export function pendingNotices(branch: ReturnType<Manager["getBranch"]>): string[] {
+export function pendingNotices(branch: ReturnType<Manager["getBranch"]>, currentTicket?: string): string[] {
   let start = 0;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i]!;
@@ -32,6 +32,8 @@ export function pendingNotices(branch: ReturnType<Manager["getBranch"]>): string
   }
   return branch.slice(start).flatMap(entry => {
     if (entry.type !== "custom_message" || !NOTICE_TYPES.has(entry.customType)) return [];
+    // This dispatch already accounts for its own notices, including ones Pi filtered out.
+    if (currentTicket && (entry.details as { acpDispatchTicket?: unknown } | undefined)?.acpDispatchTicket === currentTicket) return [];
     const text = typeof entry.content === "string" ? entry.content
       : entry.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
     return text.trim() ? [text.trim().slice(0, 2_000)] : [];

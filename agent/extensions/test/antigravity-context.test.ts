@@ -701,11 +701,16 @@ test("settled workers, bg processes, /browser, /deploy, and TurnError partial re
     emit("before_agent_start", { messageType: "custom", message: settledMsg, systemPromptOptions: {} });
     emit("message_start", { message: settledMsg });
     const desc1 = registeredTool.prepareLoadout().descriptions.antigravity_acp_turn as string;
+    const loadout = { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: desc1, parameters: { type: "object" } }] };
+    const receipt = emit("message_end", { message: settledMsg }).message;
+    const [notice] = emit("context_with_system", { messages: [{ ...receipt, timestamp: 520 }] }).messages;
+    const projected = { role: "user", content: [{ type: "text", text: notice.content }], timestamp: 520 };
+    const stale = await registeredProvider.streamSimple(ctx.model, {
+      messages: [{ ...projected, content: [{ type: "text", text: "task_1 settled" }] }, { role: "assistant", content: [] }, loadout],
+    }, { sessionId: "sess-wake" }).result();
+    assert.equal(stale.stopReason, "error", "a matching notice from a previous turn cannot satisfy the current ticket");
     const msg1 = await registeredProvider.streamSimple(ctx.model, {
-      messages: [
-        { role: "system", content: "", toolsAdded: [{ name: "antigravity_acp_turn", description: desc1, parameters: { type: "object" } }] },
-        { role: "user", content: [{ type: "text", text: "task_1 settled" }], timestamp: 500 },
-      ],
+      messages: [loadout, projected],
     }, { sessionId: "sess-wake" }).result();
     assert.equal(msg1.stopReason, "toolUse");
     const res1 = await registeredTool.execute(msg1.content[0].id, { ticket: msg1.content[0].id }, undefined, undefined, ctx);
@@ -837,7 +842,7 @@ test("stopping an ACP turn cancels it natively and keeps the conversation open",
   await Promise.all([session.close(), lost.close()]);
 });
 
-test("Pi steers a running Antigravity turn in place, and a stop keeps the native conversation for the redirect", { timeout: 15_000 }, async (t) => {
+test("Pi delivers steers, redirects and settled notices to the native conversation", { timeout: 15_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-agy-steer-"));
   const settingsManager = SettingsManager.inMemory();
   const model: Model<"antigravity-agent-session"> = {
@@ -847,10 +852,14 @@ test("Pi steers a running Antigravity turn in place, and a stop keeps the native
   };
   const loader = new DefaultResourceLoader({
     cwd: root, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
-    extensionFactories: [installAntigravity],
+    extensionFactories: [installAntigravity, pi => { pi.on("context", event => {
+      if (filterNotices) return { messages: event.messages.filter(m => m.role !== "custom" || m.customType !== "async-task-settled") };
+    }); }],
   });
+  let filterNotices = false;
   const gate = () => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; };
   const firstStarted = gate(), steerArrived = gate(), secondStarted = gate(), lateSteer = gate();
+  const busy = gate(), finish = gate();
   let steerAccepts = true;
   const sessions: unknown[] = [];
   const steered: unknown[] = [];
@@ -877,6 +886,7 @@ test("Pi steers a running Antigravity turn in place, and a stop keeps the native
       await lateSteer.promise;
       throw new TurnError("Antigravity ACP process exited.", { calls: [], partialReply: "", cancelled: false });
     }
+    if (sessions.length === 8) { busy.open(); await finish.promise; }
     return { text: sessions.length === 3 ? "Doing D." : "Doing F." };
   });
   try {
@@ -925,6 +935,35 @@ test("Pi steers a running Antigravity turn in place, and a stop keeps the native
       assert.deepEqual(native.mock.calls[4]!.arguments[2], [{ type: "text", text: "Also F" }]);
       assert.notEqual(sessions[4], sessions[3], "a failed turn's conversation is not reused");
       assert.equal(lastReply(), "Doing F.");
+
+      // Timestamps and dispatch tickets must not enter the native prompt or reopen the session.
+      const content = "Sample completion";
+      for (const [i, customType] of ["async-task-settled", "bg-process-settled"].entries()) {
+        await session.sendCustomMessage({ customType, content, display: true, details: {} }, { triggerTurn: true });
+        assert.equal(native.mock.callCount(), 6 + i, `${customType} must wake the idle lead exactly once`);
+        assert.deepEqual(native.mock.calls.at(-1)!.arguments[2], [{ type: "text", text: content }]);
+        assert.equal(sessions.at(-1), sessions[4], "wake the existing native conversation");
+        assert.equal(lastReply(), "Doing F.");
+      }
+      await session.sendCustomMessage({ customType: "unrelated-notice", content, display: true, details: {} }, { triggerTurn: true });
+      assert.equal(native.mock.callCount(), 7, "the notice type, not the text, authorizes the wake");
+
+      const running = session.prompt("Continue the task");
+      await busy.promise;
+      await session.sendCustomMessage({ customType: "async-task-recovery", content: "Worker needs attention", display: true, details: {} }, { triggerTurn: true, deliverAs: "steer" });
+      finish.open();
+      await running;
+      assert.equal(native.mock.callCount(), 9, "a queued recovery survives delivery of the preceding ACP answer");
+      assert.deepEqual(native.mock.calls.at(-1)!.arguments[2], [{ type: "text", text: "Worker needs attention" }]);
+
+      filterNotices = true;
+      await session.sendCustomMessage({ customType: "async-task-settled", content: "Filtered notice", display: true, details: {} }, { deliverAs: "nextTurn" });
+      await session.sendCustomMessage({ customType: "browser-handoff", content: "Use the shared tab", display: true, details: {} }, { triggerTurn: true });
+      assert.equal(native.mock.callCount(), 10, "the visible notice still runs when another in its batch is filtered");
+      assert.deepEqual(native.mock.calls.at(-1)!.arguments[2], [{ type: "text", text: "Use the shared tab" }]);
+      await session.sendCustomMessage({ customType: "unrelated-notice", content, display: true, details: {} }, { deliverAs: "nextTurn" });
+      await session.sendCustomMessage({ customType: "async-task-settled", content, display: true, details: {} }, { triggerTurn: true });
+      assert.equal(native.mock.callCount(), 10, "a same-body unrelated notice cannot replace a filtered authorized notice");
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     } finally {
       await session.abort();
