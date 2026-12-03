@@ -735,3 +735,202 @@ test("settled workers, bg processes, /browser, /deploy, and TurnError partial re
     if (originalApex === undefined) delete process.env.GOOEYPI_MANAGES_ASK_USER; else process.env.GOOEYPI_MANAGES_ASK_USER = originalApex;
   }
 });
+
+/** Mimics agy 1.5.23 as observed live: a second session/prompt ends the open one with end_turn and carries the turn; session/cancel answers `cancelled`. */
+class FakeAgy {
+  readonly prompts: { params: { prompt: unknown[] }; settle(result: unknown): void; fail(error: Error): void; open: boolean }[] = [];
+  readonly notes: string[] = [];
+  isClosed = false;
+  closeOnCancel = false;
+  private live() { return this.prompts.filter(prompt => prompt.open).at(-1); }
+  request(method: string, params: any) {
+    if (method === "session/set_config_option") return Promise.resolve({ configOptions: [{ id: "model", currentValue: params.value, options: [{ value: "m1" }] }] });
+    if (method === "session/close") return Promise.resolve({});
+    if (method !== "session/prompt") return Promise.reject(new Error(`unexpected ${method}`));
+    this.live()?.settle({ stopReason: "end_turn" });
+    return new Promise((resolve, reject) => {
+      const entry = { params, open: true,
+        settle: (result: unknown) => { entry.open = false; resolve(result); },
+        fail: (error: Error) => { entry.open = false; reject(error); } };
+      this.prompts.push(entry);
+    });
+  }
+  notify(method: string) {
+    this.notes.push(method);
+    if (method !== "session/cancel") return;
+    if (this.closeOnCancel) this.close(new Error("ACP process exited."));
+    else this.live()?.settle({ stopReason: "cancelled" });
+  }
+  close(error: Error) {
+    this.isClosed = true;
+    for (const prompt of this.prompts) if (prompt.open) prompt.fail(error);
+  }
+}
+
+function fakeSession(agy: FakeAgy, promptSteer = true) {
+  const session = new AntigravitySession(process.cwd(), []);
+  Object.assign(session, { peer: agy, sessionId: "native-1", starting: Promise.resolve(), model: { id: "model", options: [{ value: "m1" }] }, promptSteer, acceptsImages: true });
+  return session;
+}
+const chunk = (session: AntigravitySession, text: string) =>
+  (session as unknown as { onUpdate(update: Record<string, unknown>): void }).onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const until = async (ready: () => boolean) => { while (!ready()) await new Promise(resolve => setImmediate(resolve)); };
+
+test("ACP steering joins the running native turn instead of ending it", async () => {
+  const agy = new FakeAgy();
+  const session = fakeSession(agy);
+  const bound: string[] = [];
+  const answer = session.prompt("m1", undefined, [{ type: "text", text: "List birds" }], {} as never, undefined, () => {}, id => bound.push(id));
+  assert.equal(session.steer([{ type: "text", text: "Only seabirds" }]), true, "direction given before the prompt is sent joins it");
+  await until(() => agy.prompts.length === 1);
+  assert.deepEqual(agy.prompts[0]!.params.prompt, [{ type: "text", text: "List birds" }, { type: "text", text: "Only seabirds" }]);
+  chunk(session, "1. Gannet\n");
+  assert.equal(session.steer([{ type: "text", text: "Now three fish" }]), true);
+  assert.equal(agy.prompts[0]!.open, false, "agy ends the open prompt when steered");
+  assert.equal(agy.prompts.length, 2);
+  chunk(session, "Salmon, Tuna, Cod");
+  agy.prompts[1]!.settle({ stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 30, thoughtTokens: 20, totalTokens: 130 } });
+  const result = await answer;
+  assert.equal(result.text, "1. Gannet\nSalmon, Tuna, Cod");
+  assert.equal(result.metrics?.steers, 1);
+  assert.equal(result.usage?.output, 30, "agy's outputTokens already include thoughts");
+  assert.deepEqual(agy.notes, [], "steering never cancels");
+  assert.deepEqual(bound, ["native-1"]);
+  assert.equal(session.isClosing, false);
+  assert.equal(session.steer([{ type: "text", text: "late" }]), false, "a settled turn takes no steering");
+
+  const older = fakeSession(new FakeAgy(), false);
+  const olderAgy = (older as unknown as { peer: FakeAgy }).peer;
+  const pendingOlder = older.prompt("m1", undefined, [{ type: "text", text: "Go" }], {} as never, undefined, () => {}, () => {});
+  await until(() => olderAgy.prompts.length === 1);
+  assert.equal(older.steer([{ type: "text", text: "Redirect" }]), false, "agy before 1.5 only queues a second prompt, so Pi interrupts instead");
+  olderAgy.prompts[0]!.settle({ stopReason: "end_turn" });
+  await pendingOlder;
+  await Promise.all([session.close(), older.close()]);
+});
+
+test("stopping an ACP turn cancels it natively and keeps the conversation open", async () => {
+  const agy = new FakeAgy();
+  const session = fakeSession(agy);
+  const stop = new AbortController();
+  const stopped = session.prompt("m1", undefined, [{ type: "text", text: "Long task" }], {} as never, stop.signal, () => {}, () => {});
+  await until(() => agy.prompts.length === 1);
+  chunk(session, "Partial");
+  stop.abort();
+  await assert.rejects(stopped, (error: unknown) => error instanceof TurnError && error.cancelled && error.intact && error.partialReply === "Partial");
+  assert.deepEqual(agy.notes, ["session/cancel"]);
+  assert.equal(session.isClosing, false, "the ACP process and session stay up");
+  const next = session.prompt("m1", undefined, [{ type: "text", text: "Continue" }], {} as never, undefined, () => {}, () => {});
+  await until(() => agy.prompts.length === 2);
+  agy.prompts[1]!.settle({ stopReason: "end_turn" });
+  await next;
+
+  const dying = new FakeAgy();
+  dying.closeOnCancel = true;
+  const lost = fakeSession(dying);
+  const stopLost = new AbortController();
+  const failing = lost.prompt("m1", undefined, [{ type: "text", text: "Long task" }], {} as never, stopLost.signal, () => {}, () => {});
+  await until(() => dying.prompts.length === 1);
+  stopLost.abort();
+  await assert.rejects(failing, (error: unknown) => error instanceof TurnError && !error.intact);
+  assert.equal(lost.isClosing, true, "without a clean `cancelled` answer Pi stops the ACP process");
+  await Promise.all([session.close(), lost.close()]);
+});
+
+test("Pi steers a running Antigravity turn in place, and a stop keeps the native conversation for the redirect", { timeout: 15_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-agy-steer-"));
+  const settingsManager = SettingsManager.inMemory();
+  const model: Model<"antigravity-agent-session"> = {
+    id: "gemini-4-neon", name: "Gemini", api: "antigravity-agent-session", provider: "agy-acp", baseUrl: "acp://local",
+    input: ["text", "image"], reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const loader = new DefaultResourceLoader({
+    cwd: root, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
+    extensionFactories: [installAntigravity],
+  });
+  const gate = () => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; };
+  const firstStarted = gate(), steerArrived = gate(), secondStarted = gate(), lateSteer = gate();
+  let steerAccepts = true;
+  const sessions: unknown[] = [];
+  const steered: unknown[] = [];
+  t.mock.method(AntigravitySession.prototype, "steer", (blocks: unknown) => {
+    if (!steerAccepts) return false;
+    steered.push(blocks);
+    (steered.length === 1 ? steerArrived : lateSteer).open();
+    return true;
+  });
+  const native = t.mock.method(AntigravitySession.prototype, "prompt", async function (this: AntigravitySession, ...args: Parameters<AntigravitySession["prompt"]>) {
+    sessions.push(this);
+    args[6]("native-1");
+    if (sessions.length === 1) {
+      firstStarted.open();
+      await steerArrived.promise;
+      return { text: "Did A, then B." };
+    }
+    if (sessions.length === 2) {
+      secondStarted.open();
+      await new Promise(resolve => args[4]!.addEventListener("abort", resolve, { once: true }));
+      throw new TurnError("Antigravity turn was cancelled.", { calls: [], partialReply: "", cancelled: true, intact: true });
+    }
+    if (sessions.length === 4) {
+      await lateSteer.promise;
+      throw new TurnError("Antigravity ACP process exited.", { calls: [], partialReply: "", cancelled: false });
+    }
+    return { text: sessions.length === 3 ? "Doing D." : "Doing F." };
+  });
+  try {
+    await loader.reload();
+    const modelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(root, "auth.json"), refreshOnCreate: false });
+    const { session } = await createAgentSession({ cwd: root, agentDir: root, settingsManager, modelRuntime, model, thinkingLevel: "high", sessionManager: SessionManager.inMemory(root), resourceLoader: loader, noTools: "builtin" });
+    try {
+      const notices: string[] = [];
+      await session.bindExtensions({ mode: "tui", abortHandler: () => { session.clearQueue(); void session.abort(); }, uiContext: { notify: (msg: string) => notices.push(msg) } as never, onError: error => notices.push(error.error) });
+      const userTexts = () => session.state.messages.filter(m => m.role === "user").map(m => (m.content as { type: string; text?: string }[]).map(part => part.text).join(""));
+      const lastReply = () => { const last = session.state.messages.at(-1); return last?.role === "assistant" ? last.content.map(part => part.type === "text" ? part.text : "").join("") : undefined; };
+
+      const first = session.prompt("Do A");
+      await firstStarted.promise;
+      assert.equal(await session.steer("Also B"), "queued");
+      await first;
+      assert.equal(native.mock.callCount(), 1, "the running ACP turn answers the steer; Pi does not dispatch it again");
+      assert.deepEqual(steered, [[{ type: "text", text: "Also B" }]]);
+      assert.deepEqual(userTexts(), ["Do A", "Also B"], "the steer stays in the Pi transcript");
+      assert.equal(lastReply(), "Did A, then B.");
+      assert.ok(notices.some(n => n.includes("Steering sent to Antigravity")));
+
+      // A turn that cannot take steering is stopped natively; its conversation takes the redirect.
+      steerAccepts = false;
+      const second = session.prompt("Do C");
+      await secondStarted.promise;
+      assert.equal(await session.steer("Do D instead"), "queued");
+      await second;
+      assert.equal(native.mock.callCount(), 3);
+      assert.equal(sessions[2], sessions[1], "the stopped native conversation is reused");
+      assert.equal(sessions[1], sessions[0]);
+      const redirect = (native.mock.calls[2]!.arguments[2][0] as { text: string }).text;
+      assert.match(redirect, /^\[The user stopped your previous turn\.[^\]]*\]\n\nDo D instead$/, "the conversation already holds the stopped request");
+      const stoppedReceipt = session.state.messages.find(m => m.role === "toolResult" && m.isError);
+      assert.ok(stoppedReceipt?.role === "toolResult");
+      assert.equal((stoppedReceipt.details as { acpResumable?: boolean } | undefined)?.acpResumable, true);
+      assert.equal(lastReply(), "Doing D.");
+
+      // A steer the failed turn may not have applied is dispatched on its own when Pi delivers it.
+      steerAccepts = true;
+      const fourth = session.prompt("Do E");
+      await until(() => sessions.length === 4);
+      assert.equal(await session.steer("Also F"), "queued");
+      await fourth;
+      assert.equal(native.mock.callCount(), 5);
+      assert.deepEqual(native.mock.calls[4]!.arguments[2], [{ type: "text", text: "Also F" }]);
+      assert.notEqual(sessions[4], sessions[3], "a failed turn's conversation is not reused");
+      assert.equal(lastReply(), "Doing F.");
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      await session.abort();
+      session.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

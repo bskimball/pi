@@ -21,6 +21,27 @@ const MAX_NESTED_DETAILS_BYTES = 4_096;
 export const RELAY_AFTER_MS = 150_000;
 /** Abort only if Antigravity goes completely silent with no Pi tools running (matches other Pi providers' per-step timeouts). */
 export const IDLE_LIMIT_MS = 15 * 60_000;
+/** How long a cancelled prompt may take to answer `cancelled` before Pi stops the ACP process instead. */
+export const CANCEL_GRACE_MS = 5_000;
+/** agy 1.5.0+ treats a session/prompt sent during an open prompt as steering: the open prompt ends and the turn continues. */
+const PROMPT_STEER_VERSION = [1, 5, 0] as const;
+const atLeast = (version: unknown, min: readonly number[]) => {
+  const parts = typeof version === "string" ? version.match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) : undefined;
+  if (!parts) return false;
+  for (let i = 0; i < min.length; i++) if (parts[i] !== min[i]) return parts[i]! > min[i]!;
+  return true;
+};
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      error => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
 const errorResult = (text: string): BridgeToolResult => ({ isError: true, content: [{ type: "text", text }] });
 const UNSAFE_DISPLAY = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 export const safeDisplay = (text: string) => text.replace(UNSAFE_DISPLAY, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -245,6 +266,11 @@ interface Turn {
   signal: AbortSignal;
   awaitingApproval: boolean;
   prompting: boolean;
+  /** The session/prompt that currently carries the turn; a steer replaces it. */
+  request?: Promise<AcpPromptResult>;
+  /** Steering accepted before the first session/prompt was sent; it joins that prompt. */
+  early: (TextContent | ImageContent)[];
+  steers: number;
   reply: string;
   truncated: boolean;
   thinking?: boolean;
@@ -280,6 +306,7 @@ export interface TurnMetrics {
   contextWindow?: number;
   authRetries?: number;
   priorAuthMs?: number;
+  steers?: number;
 }
 
 export class TurnError extends Error {
@@ -287,14 +314,17 @@ export class TurnError extends Error {
   readonly partialReply: string;
   readonly cancelled: boolean;
   readonly authRetryable: boolean;
+  /** The ACP process and native conversation survived the failure and can take the next prompt. */
+  readonly intact: boolean;
   readonly metrics?: TurnMetrics;
-  constructor(message: string, options: { calls: NestedCallRecord[]; partialReply: string; cancelled: boolean; authRetryable?: boolean; metrics?: TurnMetrics }) {
+  constructor(message: string, options: { calls: NestedCallRecord[]; partialReply: string; cancelled: boolean; authRetryable?: boolean; intact?: boolean; metrics?: TurnMetrics }) {
     super(message);
     this.name = "TurnError";
     this.calls = options.calls;
     this.partialReply = options.partialReply;
     this.cancelled = options.cancelled;
     this.authRetryable = options.authRetryable === true;
+    this.intact = options.intact === true;
     this.metrics = options.metrics;
   }
 }
@@ -302,7 +332,7 @@ export class TurnError extends Error {
 interface Relay { name: string; done: Promise<BridgeToolResult>; settled?: BridgeToolResult }
 
 export interface TurnUsage { input: number; output: number; cacheRead: number; cacheWrite: number; total: number; context?: number; contextSize?: number }
-export interface TurnAnswer { text: string; usage?: TurnUsage; checkpoint?: boolean; isError?: boolean; calls?: NestedCallRecord[]; metrics?: TurnMetrics }
+export interface TurnAnswer { text: string; usage?: TurnUsage; checkpoint?: boolean; isError?: boolean; intact?: boolean; calls?: NestedCallRecord[]; metrics?: TurnMetrics }
 /** A Pi worker's role, as granted by its Pi tool allowlist. */
 export interface WorkerRole { worker: boolean; active: readonly string[] }
 
@@ -343,6 +373,7 @@ export class AntigravitySession {
   private peer?: JsonRpcPeer;
   private sessionId?: string;
   private acceptsImages = false;
+  private promptSteer = false;
   private model?: AcpConfigOption;
   private inventory: string[] = [];
   private turn?: Turn;
@@ -576,6 +607,7 @@ export class AntigravitySession {
     }
     if (this.instructions && !init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append) throw new Error("Antigravity does not offer the prompt extension required for this Pi mode.");
     this.acceptsImages = init.agentCapabilities?.promptCapabilities?.image === true;
+    this.promptSteer = atLeast(init.agentInfo?.version, PROMPT_STEER_VERSION);
     if (this.resumeId && !init.agentCapabilities?.sessionCapabilities?.resume) throw new Error("This Antigravity CLI cannot resume the saved conversation. Start a new Pi thread to start fresh.");
     const session = await link.request<AcpNewSessionResult>(this.resumeId ? "session/resume" : "session/new", {
       cwd: this.cwd,
@@ -617,8 +649,36 @@ export class AntigravitySession {
   private usage(raw: AcpUsage | undefined, turn: Turn): TurnUsage | undefined {
     if (!raw && turn.contextUsed === undefined) return undefined;
     const n = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
-    const input = n(raw?.inputTokens), output = n(raw?.outputTokens) + n(raw?.thoughtTokens), cacheRead = n(raw?.cachedReadTokens), cacheWrite = n(raw?.cachedWriteTokens);
+    // agy's outputTokens already include thoughtTokens (totalTokens = input + output).
+    const input = n(raw?.inputTokens), output = n(raw?.outputTokens), cacheRead = n(raw?.cachedReadTokens), cacheWrite = n(raw?.cachedWriteTokens);
     return { input, output, cacheRead, cacheWrite, total: n(raw?.totalTokens) || input + output + cacheRead + cacheWrite, context: turn.contextUsed, contextSize: this.contextSize };
+  }
+
+  private sendPrompt(prompt: (TextContent | ImageContent)[]) {
+    const request = this.peer!.request<AcpPromptResult>("session/prompt", { sessionId: this.sessionId, prompt });
+    void request.catch(() => {}); // A superseded or cancelled prompt may settle after nobody awaits it.
+    return request;
+  }
+
+  /**
+   * Add user direction to the running turn without ending it. Before the first session/prompt
+   * the direction joins that prompt. Afterwards agy 1.5+ takes a second session/prompt as
+   * steering: it ends the open prompt and applies the direction at its next step, keeping the
+   * conversation, running tools and subagents. Returns false when the turn cannot take it.
+   */
+  steer(blocks: (TextContent | ImageContent)[]): boolean {
+    const turn = this.turn;
+    if (!turn || !blocks.length || turn.signal.aborted || this.closing) return false;
+    if (!turn.request) {
+      turn.early.push(...blocks);
+      return true;
+    }
+    if (!turn.prompting || !this.promptSteer || !this.sessionId || !this.peer || this.peer.isClosed) return false;
+    if (!this.acceptsImages && blocks.some(block => block.type === "image")) return false;
+    turn.request = this.sendPrompt(blocks);
+    turn.steers++;
+    turn.touch();
+    return true;
   }
 
   async prompt(modelId: string, effort: string | undefined, prompt: (TextContent | ImageContent)[], ctx: ExtensionToolContext, signal: AbortSignal | undefined, update: Turn["update"], bind: (sessionId: string) => void, activity = new TurnActivity(this.cwd), onContextWindow?: (size: number) => void): Promise<TurnAnswer> {
@@ -628,10 +688,11 @@ export class AntigravitySession {
     const controller = new AbortController();
     const runSignal = AbortSignal.any([controller.signal, this.lifetime.signal, ...(signal ? [signal] : [])]);
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let stoppedEarly = false;
     const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
     const turn: Turn = {
       ctx, signal: runSignal, awaitingApproval: false, prompting: false, reply: "", truncated: false, activity, metrics, onContextWindow,
-      activePiCalls: 0, piToolMs: 0, calls: [], callSeq: 0,
+      early: [], steers: 0, activePiCalls: 0, piToolMs: 0, calls: [], callSeq: 0,
       touch: () => {
         clearIdle();
         if (!turn.prompting || turn.activePiCalls > 0 || runSignal.aborted) return;
@@ -648,29 +709,57 @@ export class AntigravitySession {
       const selectingAt = performance.now();
       try { await this.select(modelId, effort, runSignal); }
       finally { metrics.selectMs = Math.round(performance.now() - selectingAt); }
-      if (!this.acceptsImages && prompt.some((block) => block.type === "image")) throw new Error("This Antigravity CLI does not support image input over ACP.");
+      const initial = [...prompt, ...turn.early];
+      if (!this.acceptsImages && initial.some((block) => block.type === "image")) throw new Error("This Antigravity CLI does not support image input over ACP.");
+      runSignal.throwIfAborted();
       bind(this.sessionId!);
       if (this.lastContextUsed !== undefined) metrics.contextStart = this.lastContextUsed;
       turn.prompting = true;
       turn.touch();
       turn.promptStartedAt = performance.now();
-      const result = await this.peer!.request<AcpPromptResult>("session/prompt", { sessionId: this.sessionId, prompt }, { signal: runSignal });
+      turn.request = this.sendPrompt(initial);
+      let result!: AcpPromptResult;
+      // A steer ends the open prompt (end_turn) and the turn continues under the newer one.
+      for (;;) {
+        const request: Promise<AcpPromptResult> = turn.request!;
+        try { result = await abortable(request, runSignal); }
+        catch (error) {
+          if (turn.request !== request && !runSignal.aborted) continue;
+          throw error;
+        }
+        if (turn.request === request) break;
+      }
       metrics.promptMs = Math.round(performance.now() - turn.promptStartedAt);
       turn.prompting = false;
       clearIdle();
-      if (result.stopReason !== "end_turn") throw new Error(`Antigravity did not complete the turn (${safeDisplay(String(result.stopReason)).slice(0, 80)}).`);
+      if (result.stopReason !== "end_turn") {
+        stoppedEarly = true; // The native turn ended on its own terms; the conversation is still usable.
+        throw new Error(`Antigravity did not complete the turn (${safeDisplay(String(result.stopReason)).slice(0, 80)}).`);
+      }
       if (this.tools.length && !this.bridge.hasHandshake(this.tenant)) throw new Error("Antigravity did not connect to the Pi MCP tools.");
       const pending = [...this.relays.entries()].filter(([, relay]) => !relay.settled).map(([id, relay]) => `${relay.name} (${id})`);
       const note = pending.length ? `\n\n[Pi cancelled unfinished tool calls when the turn ended: ${pending.join(", ")}]` : "";
       return { text: turn.reply + (turn.truncated ? "\n[Antigravity response truncated]" : "") + note, usage: this.usage(result.usage, turn), calls: turn.calls, metrics };
     } catch (error) {
       clearIdle();
-      if (turn.prompting && this.sessionId && process.platform !== "win32") this.peer?.notify("session/cancel", { sessionId: this.sessionId });
+      turn.prompting = false;
       const cancelled = runSignal.aborted;
-      void this.close().catch(() => {}); // Shut down the native process even if a nested Pi tool ignores abort.
-      const wrap = (message: string, wasCancelled = false, authRetryable = false) => new TurnError(message, { calls: turn.calls, partialReply: turn.reply, cancelled: wasCancelled, authRetryable, metrics });
+      let intact = stoppedEarly;
+      // Cancel the native turn but keep its conversation: agy answers the open prompt with
+      // `cancelled` and the session takes the next prompt. Stop the process only if it does not.
+      if (cancelled && turn.request && !turn.violation && !turn.timedOut && this.sessionId && this.peer && !this.peer.isClosed && !this.closing) {
+        this.peer.notify("session/cancel", { sessionId: this.sessionId });
+        const settled = await within(turn.request, CANCEL_GRACE_MS);
+        intact = settled?.stopReason === "cancelled" || settled?.stopReason === "end_turn";
+      }
+      controller.abort();
+      if (this.inFlightPiCalls.size > 0) await within(Promise.allSettled(this.inFlightPiCalls), 500);
+      // A Pi tool that ignores abort may still be mutating state; never hand that session on.
+      if (this.inFlightPiCalls.size > 0 || this.closing) intact = false;
+      if (!intact) void this.close().catch(() => {});
+      const wrap = (message: string, wasCancelled = false, authRetryable = false) => new TurnError(message, { calls: turn.calls, partialReply: turn.reply, cancelled: wasCancelled, authRetryable, intact, metrics });
       if (turn.violation) throw wrap(turn.violation);
-      if (turn.checkpoint !== undefined) return { ...turn.checkpoint, checkpoint: true, calls: turn.calls, metrics };
+      if (turn.checkpoint !== undefined) return { ...turn.checkpoint, checkpoint: true, intact, calls: turn.calls, metrics };
       if (turn.timedOut) throw wrap("Antigravity turn timed out after inactivity.", true);
       if (cancelled) throw wrap("Antigravity turn was cancelled.", true);
       if (error instanceof JsonRpcRemoteError) {
@@ -693,6 +782,7 @@ export class AntigravitySession {
       metrics.nativeCalls = activity.nativeCalls;
       metrics.piCalls = turn.callSeq;
       metrics.piToolMs = Math.round(turn.piToolMs);
+      if (turn.steers) metrics.steers = turn.steers;
       if (turn.contextUsed !== undefined) metrics.contextEnd = turn.contextUsed;
       if (this.contextSize !== undefined) metrics.contextWindow = this.contextSize;
       this.relays.clear();

@@ -21,6 +21,7 @@ export interface AcpSessionUpdate {
 }
 export interface AcpInitializeResult {
   protocolVersion?: number;
+  agentInfo?: { name?: string; version?: string };
   agentCapabilities?: {
     promptCapabilities?: { image?: boolean };
     sessionCapabilities?: { resume?: object };

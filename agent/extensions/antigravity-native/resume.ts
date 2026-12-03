@@ -6,10 +6,13 @@ import { getAgentDir, type ExtensionToolContext } from "@earendil-works/pi-codin
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 type Manager = ExtensionToolContext["sessionManager"];
+/** The dispatch left its native conversation consistent: it completed, or stopped with the session kept open. */
 export function completedDispatch(manager: Manager, ticket: string) {
-  return manager.getBranch().some(entry => entry.type === "message" && entry.message.role === "toolResult" &&
-    entry.message.toolName === "antigravity_acp_turn" && entry.message.toolCallId === ticket && !entry.message.isError &&
-    !(entry.message.details as { checkpoint?: boolean } | undefined)?.checkpoint);
+  return manager.getBranch().some(entry => {
+    if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "antigravity_acp_turn" || entry.message.toolCallId !== ticket) return false;
+    const details = entry.message.details as { checkpoint?: boolean; acpResumable?: boolean } | undefined;
+    return details?.acpResumable === true || (!entry.message.isError && !details?.checkpoint);
+  });
 }
 
 const NOTICE_TYPES = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled"]);
