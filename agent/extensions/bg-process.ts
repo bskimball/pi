@@ -24,6 +24,7 @@ import { appendStream, emptyStream, type JobState, type JobStatus, type StreamBu
 import { readSessionJobs, removeJob, sessionJobDirectory, startPersistentJob, stopPersistentJob } from "./bg-process/internal/persistent-store.ts";
 import { createApexMirror, type ApexMirror } from "./bg-process/internal/apex-mirror.ts";
 import { PersistentMirror } from "./bg-process/internal/persistent-mirror.ts";
+import { resolveWakeup, WakeupScheduler } from "./bg-process/internal/wakeup-schedule.ts";
 
 // ---------------------------------------------------------------- constants
 
@@ -135,6 +136,23 @@ export default function (pi: ExtensionAPI) {
   const persistentMirror = mirror && new PersistentMirror(mirror);
   const apexStopping = new Set<string>();
   const apexStopped = new Set<string>();
+  // Geometric progress wakeups (15s..300s) for running jobs; one unref'd timer per job.
+  const wakeups = new WakeupScheduler({
+    getJob: (id) => {
+      if (jobs.get(id)?.persistent) refreshPersistentJobs();
+      return jobs.get(id);
+    },
+    isBusy: () => agentBusy,
+    isShuttingDown: () => shuttingDown,
+    formatAge,
+    hint: BG_SETTLED_HINT,
+    send: (notice) => {
+      pi.sendMessage(
+        { customType: "bg-process-wakeup", content: notice.content, display: true, details: notice.details },
+        { triggerTurn: true },
+      );
+    },
+  });
 
   const runningCount = () =>
     [...jobs.values()].filter((job) => job.status === "running").length;
@@ -145,6 +163,7 @@ export default function (pi: ExtensionAPI) {
       if (item.directory) removeJob(item.directory);
       persistentWatchers.get(id)?.close();
       persistentWatchers.delete(id);
+      wakeups.clear(id);
       jobs.delete(id);
     }
   };
@@ -251,6 +270,7 @@ export default function (pi: ExtensionAPI) {
     job.exitCode = exitCode;
     job.signal = signal;
     job.child = undefined;
+    wakeups.clear(job.id);
     mirror?.settled(job.id, status, exitCode, signal);
     pruneSettled();
     maybeNotifySettled(job);
@@ -312,6 +332,7 @@ export default function (pi: ExtensionAPI) {
       return `${job.id} is already ${job.status} (exit=${job.exitCode ?? "null"}).`;
     }
     job.killRequested = true;
+    wakeups.clear(job.id);
     const pid = job.pid ?? job.child?.pid;
     if (pid == null) {
       settleJob(job, "killed", null, null);
@@ -447,6 +468,9 @@ export default function (pi: ExtensionAPI) {
       persistent: Type.Optional(Type.Boolean({
         description: "Survive Pi shutdown/restart, recoverable in this conversation (default false). Stop explicitly with bg_kill.",
       })),
+      wakeup: Type.Optional(Type.Boolean({
+        description: "Send bounded progress wakeups while running (15s, 30s, 60s, 120s, then every 300s) when the agent is idle. Default true for non-persistent jobs, false for persistent ones.",
+      })),
       working_dir: Type.Optional(
         Type.String({
           description:
@@ -476,6 +500,7 @@ export default function (pi: ExtensionAPI) {
       if (cwdError) return textResult(cwdError, true, { bg: { message: cwdError } });
 
       const persistent = params.persistent === true;
+      const wakeup = resolveWakeup(params.wakeup, persistent);
       const id = persistent ? `bg_${randomUUID()}` : `bg_${nextId++}`;
       const title = cleanOneLine(params.title?.trim() || command, TITLE_CAP);
       const job: BgJob = {
@@ -503,6 +528,8 @@ export default function (pi: ExtensionAPI) {
           const state = await startPersistentJob(directory, job);
           jobs.set(id, { ...state, directory, notified: false });
           refreshPersistentJobs(ctx);
+          const armed = jobs.get(id);
+          if (wakeup && armed?.status === "running") wakeups.arm(armed);
           const pending = state.status === "running" && !state.pid;
           let action = "settled";
           if (state.status === "running") action = pending ? "Still starting" : "started";
@@ -540,6 +567,7 @@ export default function (pi: ExtensionAPI) {
 
       attachChild(job, child);
       mirror?.started(job);
+      if (wakeup && job.status === "running") wakeups.arm(job);
 
       // Detached POSIX children should not keep the parent event loop only via
       // the process group; unref is intentionally skipped so close still fires.
@@ -551,6 +579,7 @@ export default function (pi: ExtensionAPI) {
         `cwd: ${job.cwd}`,
         `command: ${cleanOneLine(job.command, LIST_CMD_CAP)}`,
         `status: running`,
+        `wakeups: ${wakeup ? "on (15s, 30s, 60s, 120s, then every 300s while idle)" : "off"}`,
         `Use bg_status id="${id}" for logs; bg_kill id="${id}" to stop.`,
       ].join("\n");
       return textResult(text, false, { bg: { job: jobView(job, false) } });
@@ -666,6 +695,7 @@ export default function (pi: ExtensionAPI) {
         const updated = { ...state, directory: job.directory, notified: job.notified };
         jobs.set(id, updated);
         const pending = state.status === "running";
+        if (!pending) wakeups.clear(id);
         let message = `${id}: ${state.status} (exit=${state.exitCode ?? "null"}).`;
         if (state.runnerUnavailable) {
           message = `${id}: runner unavailable; no PID-based kill attempted. Command and descendants require inspection.`;
@@ -705,6 +735,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", () => {
     shuttingDown = true;
+    wakeups.clearAll();
     for (const watcher of persistentWatchers.values()) watcher.close();
     persistentWatchers.clear();
     try {
