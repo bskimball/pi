@@ -154,6 +154,29 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  const BG_JOBS_STATUS_KEY = "bg-jobs";
+  let statusCtx: ExtensionContext | undefined;
+  let lastPublishedBgStatus: string | undefined;
+  const wakeupJobIds = new Set<string>();
+
+  const syncActiveBgStatus = (ctx?: ExtensionContext) => {
+    if (ctx) statusCtx = ctx;
+    const target = statusCtx;
+    if (!target?.ui?.setStatus) return;
+    let active = 0;
+    for (const job of jobs.values()) {
+      if (job.status === "running" && (!job.persistent || wakeupJobIds.has(job.id))) active += 1;
+    }
+    const next = active > 0 ? (active === 1 ? "1 bg job" : `${active} bg jobs`) : undefined;
+    if (next === lastPublishedBgStatus) return;
+    lastPublishedBgStatus = next;
+    try {
+      target.ui.setStatus(BG_JOBS_STATUS_KEY, next);
+    } catch {
+      // best-effort host signal
+    }
+  };
+
   const runningCount = () =>
     [...jobs.values()].filter((job) => job.status === "running").length;
 
@@ -271,8 +294,10 @@ export default function (pi: ExtensionAPI) {
     job.signal = signal;
     job.child = undefined;
     wakeups.clear(job.id);
+    wakeupJobIds.delete(job.id);
     mirror?.settled(job.id, status, exitCode, signal);
     pruneSettled();
+    syncActiveBgStatus();
     maybeNotifySettled(job);
   };
 
@@ -404,9 +429,11 @@ export default function (pi: ExtensionAPI) {
       } else if (job.status !== "running") {
         persistentWatchers.get(job.id)?.close();
         persistentWatchers.delete(job.id);
+        wakeupJobIds.delete(job.id);
       }
     }
     pruneSettled();
+    syncActiveBgStatus();
   };
 
   /** Apex stop requests take the same paths as bg_kill; settle emits `settled`. */
@@ -529,7 +556,11 @@ export default function (pi: ExtensionAPI) {
           jobs.set(id, { ...state, directory, notified: false });
           refreshPersistentJobs(ctx);
           const armed = jobs.get(id);
-          if (wakeup && armed?.status === "running") wakeups.arm(armed);
+          if (wakeup && armed?.status === "running") {
+            wakeupJobIds.add(id);
+            wakeups.arm(armed);
+          }
+          syncActiveBgStatus(ctx);
           const pending = state.status === "running" && !state.pid;
           let action = "settled";
           if (state.status === "running") action = pending ? "Still starting" : "started";
@@ -567,7 +598,11 @@ export default function (pi: ExtensionAPI) {
 
       attachChild(job, child);
       mirror?.started(job);
-      if (wakeup && job.status === "running") wakeups.arm(job);
+      if (wakeup && job.status === "running") {
+        wakeupJobIds.add(id);
+        wakeups.arm(job);
+      }
+      syncActiveBgStatus(ctx);
 
       // Detached POSIX children should not keep the parent event loop only via
       // the process group; unref is intentionally skipped so close still fires.
@@ -695,7 +730,11 @@ export default function (pi: ExtensionAPI) {
         const updated = { ...state, directory: job.directory, notified: job.notified };
         jobs.set(id, updated);
         const pending = state.status === "running";
-        if (!pending) wakeups.clear(id);
+        if (!pending) {
+          wakeups.clear(id);
+          wakeupJobIds.delete(id);
+        }
+        syncActiveBgStatus(ctx);
         let message = `${id}: ${state.status} (exit=${state.exitCode ?? "null"}).`;
         if (state.runnerUnavailable) {
           message = `${id}: runner unavailable; no PID-based kill attempted. Command and descendants require inspection.`;
@@ -720,6 +759,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     shuttingDown = false;
     refreshPersistentJobs(ctx);
+    syncActiveBgStatus(ctx);
   });
 
   // Busy gate is start → settled only. Do not clear on agent_end: Pi may still
@@ -749,6 +789,10 @@ export default function (pi: ExtensionAPI) {
       }
     } finally {
       jobs.clear();
+      wakeupJobIds.clear();
+      syncActiveBgStatus();
+      statusCtx = undefined;
+      lastPublishedBgStatus = undefined;
       persistentMirror?.clear();
       apexStopped.clear();
       mirror?.dispose();

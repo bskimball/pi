@@ -882,6 +882,9 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
   let agentBusy = false;
   let shuttingDown = false;
   let lastFleetKey = "";
+  const ASYNC_TASKS_STATUS_KEY = "async-tasks";
+  let statusCtx: ExtensionContext | undefined;
+  let lastPublishedTaskStatus: string | undefined;
   const dispatchWaitWakes = new Set<
     (dispatchId: string, dispatchRequest?: string) => void
   >();
@@ -948,7 +951,26 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
     return [...live, ...history].slice(0, 8);
   };
 
-  const syncFleetWidget = (_ctx?: ExtensionContext) => {
+  const syncActiveTaskStatus = (ctx?: ExtensionContext) => {
+    if (ctx) statusCtx = ctx;
+    const target = statusCtx;
+    if (!target?.ui?.setStatus) return;
+    let active = 0;
+    for (const worker of workers.values()) {
+      if (!worker.closed && isLiveLifecycle(worker.lifecycle)) active += 1;
+    }
+    const next = active > 0 ? (active === 1 ? "1 task" : `${active} tasks`) : undefined;
+    if (next === lastPublishedTaskStatus) return;
+    lastPublishedTaskStatus = next;
+    try {
+      target.ui.setStatus(ASYNC_TASKS_STATUS_KEY, next);
+    } catch {
+      // best-effort host signal
+    }
+  };
+
+  const syncFleetWidget = (ctx?: ExtensionContext) => {
+    syncActiveTaskStatus(ctx);
     const items: FleetSnapshotItem[] = snapshotFleetItems();
     // Fleet consumers remount an Apex widget when a snapshot changes. Keep the
     // key structural: lastEventAt advances for every RPC delta, including the
@@ -4884,7 +4906,7 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
     });
     dispatchSeq = 0;
     dispatchWaitWakes.clear();
-    syncFleetWidget();
+    syncFleetWidget(ctx);
   });
 
   pi.on("session_shutdown", (_event, _ctx: ExtensionContext) => {
@@ -4908,6 +4930,9 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
         worker.pinnedInvalidate = undefined;
       }
       workers.clear();
+      syncActiveTaskStatus();
+      statusCtx = undefined;
+      lastPublishedTaskStatus = undefined;
       lastFleetKey = "";
       publishFleetSnapshot([]);
     }
