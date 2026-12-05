@@ -68,6 +68,8 @@ export class LspManager {
   private clients = new Map<string, LspClient>();
   /** Shared start promises (not tied to a single caller's AbortSignal). */
   private starting = new Map<string, Promise<LspClient>>();
+  /** Negative cache of language servers not found on PATH in this session. */
+  private missingServers = new Map<LanguageKey, string>();
   private userConfig: LspUserConfig = {};
   private cwd = process.cwd();
   /** True after dispose until rearm(); blocks new work and client inserts. */
@@ -76,11 +78,13 @@ export class LspManager {
   setCwd(cwd: string): void {
     this.cwd = cwd;
     this.userConfig = loadUserConfig(cwd);
+    this.missingServers.clear();
   }
 
   /** Re-enable the manager after session_shutdown (session_start). */
   rearm(cwd?: string): void {
     this.shutDown = false;
+    this.missingServers.clear();
     if (cwd) this.setCwd(cwd);
   }
 
@@ -100,6 +104,7 @@ export class LspManager {
       ...startups.map((p) => p.then((c) => c.shutdown().catch(() => undefined)).catch(() => undefined)),
     ]);
     this.starting.clear();
+    this.missingServers.clear();
     // Leave shutDown=true until rearm() from session_start.
   }
 
@@ -188,6 +193,9 @@ export class LspManager {
 
     if (this.shutDown) throw new Error("LSP manager is shut down.");
 
+    const cachedMissing = this.missingServers.get(server.key);
+    if (cachedMissing) throw new Error(cachedMissing);
+
     let pending = this.starting.get(mapKey);
     if (!pending) {
       // Shared start is NOT tied to any single caller's AbortSignal.
@@ -222,9 +230,10 @@ export class LspManager {
     const resolved = firstResolvable(server.candidates, this.userConfig.configDir);
     if (!resolved) {
       const tried = server.candidates.map((c) => c.command).join(", ");
-      throw new Error(
-        `No language server found for ${server.key} (tried: ${tried}). ${server.missingHint}`,
-      );
+      const message =
+        `No language server found for ${server.key} (tried: ${tried}). ${server.missingHint} Do not retry lsp for ${server.key} in this session.`;
+      this.missingServers.set(server.key, message);
+      throw new Error(message);
     }
 
     if (this.shutDown) throw new Error("LSP manager shut down during server start.");

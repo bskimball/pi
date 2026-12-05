@@ -49,3 +49,5 @@ What the brief asked for that you searched for and did not find, with the terms 
 Only unresolved questions that materially affect implementation.
 
 A slice pack is orientation evidence, not authority: workers must re-read target regions and re-check worktree state immediately before editing. Never claim to have inspected a file you did not read. Distinguish facts from inference.
+
+End every response with a fenced ```` ```handoff ```` JSON block containing the five required string keys (`outcome`, `findings`, `validation`, `blockers`, `uncertainties`). Keep the handoff under 6,000 characters and 60 lines so it fits the parent's delivery budget without truncation.

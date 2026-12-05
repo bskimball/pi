@@ -8,6 +8,8 @@
 export const WAKEUP_SCHEDULE_MS: readonly number[] = [15_000, 30_000, 60_000, 120_000, 300_000];
 export const WAKEUP_PREVIEW_LINES = 8;
 export const WAKEUP_PREVIEW_CHARS = 800;
+/** Max consecutive silent wakeups before suppressing until new output arrives. */
+export const DEFAULT_MAX_SILENT_WAKEUPS = 2;
 
 /** Delay before the wakeup at `step` (0-based), capped at the final schedule entry. */
 export function wakeupDelay(step: number, schedule: readonly number[] = WAKEUP_SCHEDULE_MS): number {
@@ -93,6 +95,7 @@ export interface WakeupState {
   wakeupTimer?: ReturnType<typeof setTimeout>;
   lastWakeupStdoutBytes: number;
   lastWakeupStderrBytes: number;
+  consecutiveSilentWakeups: number;
 }
 
 export interface WakeupNotice {
@@ -118,6 +121,7 @@ export interface WakeupHost {
   formatAge(ms: number): string;
   hint: string;
   schedule?: readonly number[];
+  maxSilentWakeups?: number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -178,6 +182,7 @@ export class WakeupScheduler {
       wakeupStep: 0,
       lastWakeupStdoutBytes: job.stdout.bytes,
       lastWakeupStderrBytes: job.stderr.bytes,
+      consecutiveSilentWakeups: 0,
     };
     this.states.set(job.id, state);
     this.schedule(job.id, state);
@@ -229,6 +234,14 @@ export class WakeupScheduler {
     const stderrDelta = byteDelta(job.stderr.bytes, state.lastWakeupStderrBytes);
     state.lastWakeupStdoutBytes = job.stdout.bytes;
     state.lastWakeupStderrBytes = job.stderr.bytes;
+    const silent = stdoutDelta === 0 && stderrDelta === 0;
+    if (silent) {
+      state.consecutiveSilentWakeups += 1;
+      const limit = this.host.maxSilentWakeups ?? DEFAULT_MAX_SILENT_WAKEUPS;
+      if (state.consecutiveSilentWakeups > limit) return;
+    } else {
+      state.consecutiveSilentWakeups = 0;
+    }
     const elapsedMs = Math.max(0, (this.host.now ?? Date.now)() - job.startedAt);
     try {
       this.host.send({

@@ -708,7 +708,7 @@ function controlRenderers(
     theme: any,
     width: number,
     expanded: boolean,
-  ) => string[],
+  ) => readonly string[],
 ) {
   return withTaskPresentation({
     renderShell: "self" as const,
@@ -2604,7 +2604,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
               waiting: boolean;
               renderVersion: number;
               timeBucket: number;
-              lines: string[];
+              lines: readonly string[];
             }
           | undefined;
         return new WidthText((width) => {

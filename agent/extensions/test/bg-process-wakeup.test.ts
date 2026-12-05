@@ -178,6 +178,27 @@ describe("bg-process wakeup schedule", () => {
     assert.deepEqual(styled, { text: "ok\ndone", truncated: false });
     assert.deepEqual(formatWakeupPreview({}), { text: "", truncated: false });
   });
+
+  it("suppresses consecutive silent wakeups after the cap and resumes when new output arrives", () => {
+    const { clock, scheduler, job, sent } = harness();
+    scheduler.arm(job);
+    clock.fire(); // silent #1 -> sent
+    clock.fire(); // silent #2 -> sent
+    clock.fire(); // silent #3 -> suppressed
+    clock.fire(); // silent #4 -> suppressed
+    assert.equal(sent.length, 2);
+    assert.equal(clock.pending().length, 1, "timer remains armed for future output");
+
+    job.stdout = { text: "ready on :4321\n", bytes: 15 };
+    clock.fire(); // new output -> sent and resets silent counter
+    assert.equal(sent.length, 3);
+    assert.equal(sent[2].details.job.stdoutDeltaBytes, 15);
+
+    clock.fire(); // silent #1 after output -> sent
+    clock.fire(); // silent #2 after output -> sent
+    clock.fire(); // silent #3 after output -> suppressed
+    assert.equal(sent.length, 5);
+  });
 });
 
 describe("bg-process extension wakeups", () => {

@@ -9,6 +9,7 @@ export interface WaitObservation {
 
 export interface WaitAudit {
   workerId: string;
+  agent: string | undefined;
   generation: number | undefined;
   reportStatus: string | undefined;
   mission: string;
@@ -95,12 +96,16 @@ export function readWaitResult(
   if (reportBody === undefined) return null;
   const identity = workerIdentity(details);
   if (!identity) return null;
+  const agent = typeof identity.worker.agent === "string" && identity.worker.agent.trim()
+    ? identity.worker.agent.trim().toLowerCase()
+    : undefined;
   const mission = typeof identity.worker.mission === "string" ? identity.worker.mission : "";
   const reportStatus = isRecord(details) && typeof details.reportStatus === "string"
     ? details.reportStatus
     : undefined;
   return {
     workerId: observation.workerId,
+    agent,
     generation: observation.generation,
     reportStatus,
     mission,

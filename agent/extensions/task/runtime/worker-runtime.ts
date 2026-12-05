@@ -33,6 +33,9 @@ export const TOOL_IDLE_MS = 900_000;
 export const RETRY_COMPACT_BUDGET_MS = 600_000;
 /** Stored assistant/result preview. Full child output lives in the worker session file. */
 export const LATEST_RESULT_CHARS = 12_000;
+const TURN_BUDGET_WARN_REMAINING = 3;
+const TURN_BUDGET_WARN_MIN_CAP = 8;
+const TURN_BUDGET_FINITE_CAP = 100_000;
 
 function storeLatestText(text: string): string {
   return formatDeliveredResult(text).text;
@@ -136,6 +139,7 @@ export interface RuntimeEventWorker extends RuntimeWorker {
   generationSettledAt?: number;
   turns: number;
   maxTurns: number;
+  turnBudgetWarned?: boolean;
   pendingSteer: number;
   pendingFollowUp: number;
   pendingUi: Map<string, RuntimePendingUiRequest>;
@@ -536,6 +540,7 @@ export class WorkerRuntime<TWorker extends RuntimeWorker> {
     worker.generationStartedAt = Date.now();
     worker.generationSettledAt = undefined;
     worker.turns = 0;
+    worker.turnBudgetWarned = false;
     worker.pendingSteer = 0;
     worker.pendingFollowUp = 0;
     worker.pendingUi.clear();
@@ -648,6 +653,21 @@ export class WorkerRuntime<TWorker extends RuntimeWorker> {
           this.clearIdle(worker);
           this.forceKill(worker, `exceeded ${worker.maxTurns} turns`);
           return;
+        }
+        if (
+          !worker.turnBudgetWarned &&
+          worker.maxTurns >= TURN_BUDGET_WARN_MIN_CAP &&
+          worker.maxTurns <= TURN_BUDGET_FINITE_CAP &&
+          worker.turns === worker.maxTurns - TURN_BUDGET_WARN_REMAINING &&
+          worker.client &&
+          !worker.client.isClosed
+        ) {
+          worker.turnBudgetWarned = true;
+          const remaining = worker.maxTurns - worker.turns;
+          const message =
+            `[turn-budget] ${worker.turns}/${worker.maxTurns} turns used (${remaining} remaining before hard stop). ` +
+            "Stop starting new work, verify/commit current progress if applicable, and return your final response with the fenced ```handoff JSON block now.";
+          void worker.client.request({ type: "steer", message }, 10_000).catch(() => undefined);
         }
         this.armIdle(worker);
         break;

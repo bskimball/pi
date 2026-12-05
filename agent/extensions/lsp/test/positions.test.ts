@@ -52,4 +52,12 @@ describe("positions", () => {
     assert.equal(offsetOf(text, 1, 0, "utf-16"), 4);
     assert.equal(offsetOf(text, 2, 2, "utf-16"), 10); // "th" of three → index 8+2
   });
+
+  it("externalToLsp clamps out-of-bounds line and column to document bounds", () => {
+    const text = "ab\ncde";
+    assert.deepEqual(externalToLsp(text, 99, 50, "utf-16"), { line: 1, character: 3 });
+    assert.deepEqual(externalToLsp(text, 1, 99, "utf-16"), { line: 0, character: 2 });
+    assert.deepEqual(externalToLsp(text, 0, 0, "utf-16"), { line: 0, character: 0 });
+    assert.deepEqual(externalToLsp("", 5, 5, "utf-16"), { line: 0, character: 0 });
+  });
 });

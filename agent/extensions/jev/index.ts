@@ -7,7 +7,13 @@ import { buildJudgeQuestions, collectFindings, evidenceSufficientNoul, formatJud
 import { loadFeatureConfig } from "./internal/feature-config.ts";
 import { noteWait, pollAdvisory, readWaitObservation, readWaitResult, reportStatusAdvisory, resetLifecycleState } from "./internal/lifecycle.ts";
 import { looksSecretish, buildMemoryTriageQuestions, collectMemoryTriageFindings, formatMemoryState, formatMemoryTriageAdvisory, parseMemoryEntry } from "./internal/memory-triage.ts";
-import { buildOracleTriggerQuestions, collectOracleTriggerFindings, formatOracleTriggerAdvisory } from "./internal/oracle-trigger.ts";
+import {
+  buildOracleTriggerQuestions,
+  collectOracleTriggerFindings,
+  formatOracleTriggerAdvisory,
+  OracleTriggerDeduper,
+  shouldSkipOracleTrigger,
+} from "./internal/oracle-trigger.ts";
 import { buildRoutingQuestions, collectGuardFindings, formatRoutingAdvisory } from "./internal/routing-advisory.ts";
 import { buildHydraQuestions, extractRecentAssistantContext, formatHydraAdvisory, isHydraActive, MIN_HYDRA_PROMPT_CHARS, parseHydraSignal } from "./internal/hydra-signal.ts";
 import { buildTodoEvidenceQuestions, collectTodoEvidenceFindings, diffTodoTransitions, formatTodoEvidenceAdvisory, formatTodoState, nextTodoStatusMap, snapshotTodos } from "./internal/todo-evidence.ts";
@@ -176,6 +182,7 @@ export default function (pi: ExtensionAPI): void {
   const advisoryMeter: AdvisoryMeter = { calls: 0, tokens: 0 };
   const pendingSkills = new Map<string, string>();
   const pendingCode = new Map<string, { suggestionId: string; originatingToolCallId: string }>();
+  const oracleDeduper = new OracleTriggerDeduper();
   let lastTodoStatus = new Map<string, string>();
 
   const resetSessionState = (ctx?: { cwd?: string; ui?: { setStatus?: (key: string, text: string | undefined) => void } }) => {
@@ -184,6 +191,7 @@ export default function (pi: ExtensionAPI): void {
     sessionEpoch += 1;
     pendingSkills.clear();
     pendingCode.clear();
+    oracleDeduper.clear();
     lastTodoStatus = new Map();
     advisoryMeter.calls = 0;
     advisoryMeter.tokens = 0;
@@ -894,6 +902,7 @@ export default function (pi: ExtensionAPI): void {
       const statusNote = reportStatusAdvisory(audit);
       if (statusNote) advisories.push(statusNote);
 
+      if (audit.agent === "oracle") oracleDeduper.noteOracleSettled();
       const broken = audit.reportStatus === "missing" || audit.reportStatus === "invalid";
       if (!broken && audit.reportBody.trim().length >= 200 && audit.mission.trim().length > 0) {
         const report = audit.reportBody.length > 6000 ? audit.reportBody.slice(audit.reportBody.length - 6000) : audit.reportBody;
@@ -907,8 +916,9 @@ export default function (pi: ExtensionAPI): void {
             instructions: "Is this report about the stated mission topic?",
           },
         };
-        if (config.oracleTrigger.enabled) Object.assign(auditQuestions, buildOracleTriggerQuestions());
-        const auditDeadline = config.oracleTrigger.enabled
+        const askOracleTrigger = config.oracleTrigger.enabled && !shouldSkipOracleTrigger(audit.agent);
+        if (askOracleTrigger) Object.assign(auditQuestions, buildOracleTriggerQuestions());
+        const auditDeadline = askOracleTrigger
           ? Math.min(config.oracleTrigger.deadlineMs, CLASSIFIER_DEADLINE_MS)
           : CLASSIFIER_DEADLINE_MS;
         const outcome = await evaluateAdvisory(
@@ -939,9 +949,13 @@ export default function (pi: ExtensionAPI): void {
           if (matches?.type === "noul" && matches.noul < 0.3) {
             advisories.push(`Jev: report does not appear to address the stated mission (noul=${matches.noul}).`);
           }
-          const oracleFindings = config.oracleTrigger.enabled
+          const rawOracleFindings = askOracleTrigger
             ? collectOracleTriggerFindings(outcome.answers, config.oracleTrigger.threshold)
             : [];
+          const oracleFindings = oracleDeduper.filter(rawOracleFindings, {
+            workerId: audit.workerId,
+            generation: audit.generation,
+          });
           const oracleHint = formatOracleTriggerAdvisory(oracleFindings);
           if (oracleHint) {
             advisories.push(oracleHint);

@@ -18,7 +18,7 @@ const TURN_TOOL = "antigravity_acp_turn";
 const turnParams = Type.Object({ ticket: Type.String() });
 const isAntigravity = (model?: { provider: string; id: string }) => model?.provider === PROVIDER;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-const ALLOWED_CUSTOM_TRIGGERS = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled", "bg-process-wakeup", "idle-watcher-nudge", "browser-handoff"]);
+const ALLOWED_CUSTOM_TRIGGERS = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled", "bg-process-wakeup", "idle-watcher-nudge", "browser-handoff", "intercom_message"]);
 
 // Two supported hosts. The interactive lead: a top-level Pi terminal or Apex chat.
 // A Pi task worker (sync `task` or async task_start): Antigravity is called as a

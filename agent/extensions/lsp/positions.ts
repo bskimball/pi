@@ -126,11 +126,23 @@ function utf8Width(codePoint: number): number {
   return 4;
 }
 
+function lineCount(text: string): number {
+  let count = 1;
+  let pos = 0;
+  while ((pos = text.indexOf("\n", pos)) !== -1) {
+    count += 1;
+    pos += 1;
+  }
+  return count;
+}
+
 /**
  * Convert a user-facing 1-based column (code units in the document's encoding)
  * when the user is thinking in ordinary editor columns (UTF-16 / JS indices).
  * For agent tools we accept 1-based columns as UTF-16 code units by default
  * (matches VS Code / most editors) and convert to the server encoding.
+ * Clamps line and column to valid document bounds so servers (notably tsserver)
+ * never throw internal Debug Failure errors on stale or out-of-range coordinates.
  */
 export function externalToLsp(
   text: string,
@@ -138,13 +150,12 @@ export function externalToLsp(
   column1: number,
   encoding: PositionEncoding = "utf-16",
 ): Position {
-  const line = Math.max(0, Math.floor(line1) - 1);
-  const col0 = Math.max(0, Math.floor(column1) - 1);
-  if (encoding === "utf-16") return { line, character: col0 };
-  // Treat external column as UTF-16 (JS) index within the line, convert to encoding.
+  const maxLine = Math.max(0, lineCount(text) - 1);
+  const line = Math.min(maxLine, Math.max(0, Math.floor(line1) - 1));
   const lineText = lineAt(text, line);
-  const jsIndex = Math.min(col0, lineText.length);
-  return { line, character: characterOf(text, line, jsIndex, encoding) };
+  const col0 = Math.min(lineText.length, Math.max(0, Math.floor(column1) - 1));
+  if (encoding === "utf-16") return { line, character: col0 };
+  return { line, character: characterOf(text, line, col0, encoding) };
 }
 
 export function pickEncodingFromInitializeResult(result: unknown): PositionEncoding {

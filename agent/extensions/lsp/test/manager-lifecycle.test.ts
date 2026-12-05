@@ -74,6 +74,15 @@ describe("manager lifecycle", () => {
       });
       assert.equal(result.isError, true);
       assert.match(result.content[0].text, /No language server found|Failed to initialize|not found/i);
+      assert.match(result.content[0].text, /Do not retry lsp for go in this session/i);
+
+      // Second call hits the negative cache with the same guidance.
+      const second = await manager.execute({
+        operation: "document_symbols",
+        path: join(workspace, "main.go"),
+      });
+      assert.equal(second.isError, true);
+      assert.equal(second.content[0].text, result.content[0].text);
 
       // Allow any stray microtasks from map cleanup to run.
       await new Promise((r) => setTimeout(r, 50));

@@ -84,7 +84,8 @@ test("worker notices reach the next Antigravity turn once, and survive a failed 
   answer("agy-acp");
   assert.deepEqual(pendingNotices(manager.getBranch()), [], "a completed turn consumed them");
   notice("task_2 needs supervision", "async-task-recovery");
-  assert.deepEqual(pendingNotices(manager.getBranch()), ["task_2 needs supervision"]);
+  notice("From peer: please review", "intercom_message");
+  assert.deepEqual(pendingNotices(manager.getBranch()), ["task_2 needs supervision", "From peer: please review"]);
 });
 
 test("worker role limits map onto Antigravity action kinds", () => {
@@ -900,7 +901,7 @@ for (const worker of [false, true]) test(worker ? "late steers preserve the ACP 
       await lateSteer.promise;
       throw new TurnError("Antigravity ACP process exited.", { calls: [], partialReply: "", cancelled: false });
     }
-    if (sessions.length === 8) { busy.open(); await finish.promise; }
+    if (sessions.length === 9) { busy.open(); await finish.promise; }
     return { text: sessions.length === 3 ? "Doing D." : "Doing F." };
   });
   try {
@@ -963,7 +964,7 @@ for (const worker of [false, true]) test(worker ? "late steers preserve the ACP 
 
       // Timestamps and dispatch tickets must not enter the native prompt or reopen the session.
       const content = "Sample completion";
-      for (const [i, customType] of ["async-task-settled", "bg-process-settled"].entries()) {
+      for (const [i, customType] of ["async-task-settled", "bg-process-settled", "intercom_message"].entries()) {
         await session.sendCustomMessage({ customType, content, display: true, details: {} }, { triggerTurn: true });
         assert.equal(native.mock.callCount(), 6 + i, `${customType} must wake the idle lead exactly once`);
         assert.deepEqual(native.mock.calls.at(-1)!.arguments[2], [{ type: "text", text: content }]);
@@ -971,24 +972,24 @@ for (const worker of [false, true]) test(worker ? "late steers preserve the ACP 
         assert.equal(lastReply(), "Doing F.");
       }
       await session.sendCustomMessage({ customType: "unrelated-notice", content, display: true, details: {} }, { triggerTurn: true });
-      assert.equal(native.mock.callCount(), 7, "the notice type, not the text, authorizes the wake");
+      assert.equal(native.mock.callCount(), 8, "the notice type, not the text, authorizes the wake");
 
       const running = session.prompt("Continue the task");
       await busy.promise;
       await session.sendCustomMessage({ customType: "async-task-recovery", content: "Worker needs attention", display: true, details: {} }, { triggerTurn: true, deliverAs: "steer" });
       finish.open();
       await running;
-      assert.equal(native.mock.callCount(), 9, "a queued recovery survives delivery of the preceding ACP answer");
+      assert.equal(native.mock.callCount(), 10, "a queued recovery survives delivery of the preceding ACP answer");
       assert.deepEqual(native.mock.calls.at(-1)!.arguments[2], [{ type: "text", text: "Worker needs attention" }]);
 
       filterNotices = true;
       await session.sendCustomMessage({ customType: "async-task-settled", content: "Filtered notice", display: true, details: {} }, { deliverAs: "nextTurn" });
       await session.sendCustomMessage({ customType: "browser-handoff", content: "Use the shared tab", display: true, details: {} }, { triggerTurn: true });
-      assert.equal(native.mock.callCount(), 10, "the visible notice still runs when another in its batch is filtered");
+      assert.equal(native.mock.callCount(), 11, "the visible notice still runs when another in its batch is filtered");
       assert.deepEqual(native.mock.calls.at(-1)!.arguments[2], [{ type: "text", text: "Use the shared tab" }]);
       await session.sendCustomMessage({ customType: "unrelated-notice", content, display: true, details: {} }, { deliverAs: "nextTurn" });
       await session.sendCustomMessage({ customType: "async-task-settled", content, display: true, details: {} }, { triggerTurn: true });
-      assert.equal(native.mock.callCount(), 10, "a same-body unrelated notice cannot replace a filtered authorized notice");
+      assert.equal(native.mock.callCount(), 11, "a same-body unrelated notice cannot replace a filtered authorized notice");
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     } finally {
       await session.abort();

@@ -652,6 +652,35 @@ describe("WorkerRuntime control plane", () => {
     assert.equal(item.idleTimer, undefined);
   });
 
+  it("sends a one-time wrap-up steer 3 turns before a finite turn cap", () => {
+    const runtime = new WorkerRuntime<RuntimeEventWorker>();
+    const steers: Record<string, unknown>[] = [];
+    const item = worker({
+      maxTurns: 10,
+      disableIdleTimeout: true,
+      client: {
+        isClosed: false,
+        request: async (command) => {
+          steers.push(command);
+          return { success: true };
+        },
+        closeStdin: () => undefined,
+      },
+    });
+    for (let i = 0; i < 6; i++) runtime.handleEvent(item, { type: "turn_start" }, hooks());
+    assert.equal(steers.length, 0);
+    // Turn 7 of 10 -> 3 remaining -> triggers wrap-up steer once
+    runtime.handleEvent(item, { type: "turn_start" }, hooks());
+    assert.equal(steers.length, 1);
+    assert.equal(steers[0].type, "steer");
+    assert.match(String(steers[0].message), /7\/10 turns used \(3 remaining/);
+    // Turns 8..10 do not duplicate the warning
+    for (let i = 0; i < 3; i++) runtime.handleEvent(item, { type: "turn_start" }, hooks());
+    assert.equal(steers.length, 1);
+    assert.equal(item.killReason, undefined);
+    runtime.clearTimers(item);
+  });
+
   it("settles a generation and delegates only circuit and notification policy", () => {
     const runtime = new WorkerRuntime<RuntimeEventWorker>();
     const item = worker({

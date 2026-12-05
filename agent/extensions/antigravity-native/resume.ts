@@ -15,7 +15,7 @@ export function completedDispatch(manager: Manager, ticket: string) {
   });
 }
 
-const NOTICE_TYPES = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled"]);
+const NOTICE_TYPES = new Set(["async-task-settled", "async-task-recovery", "bg-process-settled", "intercom_message"]);
 /**
  * Pi worker notices appended since Antigravity last finished a turn in this branch (or, on the
  * first Antigravity turn, since the previous model's last answer). Antigravity never sees Pi's

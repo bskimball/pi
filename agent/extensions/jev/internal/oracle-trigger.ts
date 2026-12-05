@@ -9,6 +9,62 @@ export interface OracleTriggerFinding {
 }
 
 export const MAX_ORACLE_ADVISORY_CHARS = 200;
+export const ORACLE_TRIGGER_COOLDOWN_MS = 5 * 60_000;
+
+const ORACLE_TRIGGER_SKIP_AGENTS = new Set([
+  "oracle",
+  "scout",
+  "inspector",
+  "librarian",
+  "scribe",
+  "researcher",
+]);
+
+/** Skip Oracle review triggers on Oracle itself and read-only research/inspection workers. */
+export function shouldSkipOracleTrigger(agent: string | undefined): boolean {
+  if (!agent) return false;
+  return ORACLE_TRIGGER_SKIP_AGENTS.has(agent.trim().toLowerCase());
+}
+
+/** Per-session deduplication and cooldown for Oracle review advisories. */
+export class OracleTriggerDeduper {
+  private readonly seenKeys = new Set<string>();
+  private readonly lastEmittedAt = new Map<string, number>();
+  private readonly cooldownMs: number;
+
+  constructor(cooldownMs = ORACLE_TRIGGER_COOLDOWN_MS) {
+    this.cooldownMs = cooldownMs;
+  }
+
+  noteOracleSettled(now = Date.now()): void {
+    for (const id of Object.keys(ORACLE_TRIGGER_QUESTIONS)) {
+      this.lastEmittedAt.set(id, now);
+    }
+  }
+
+  filter(
+    findings: OracleTriggerFinding[],
+    context: { workerId: string; generation?: number; now?: number },
+  ): OracleTriggerFinding[] {
+    const now = context.now ?? Date.now();
+    const kept: OracleTriggerFinding[] = [];
+    for (const finding of findings) {
+      const key = `${context.workerId}\0${context.generation ?? ""}\0${finding.id}`;
+      if (this.seenKeys.has(key)) continue;
+      const last = this.lastEmittedAt.get(finding.id);
+      if (last !== undefined && now - last < this.cooldownMs) continue;
+      this.seenKeys.add(key);
+      this.lastEmittedAt.set(finding.id, now);
+      kept.push(finding);
+    }
+    return kept;
+  }
+
+  clear(): void {
+    this.seenKeys.clear();
+    this.lastEmittedAt.clear();
+  }
+}
 
 export const ORACLE_TRIGGER_QUESTIONS: Record<string, {
   label: string;
