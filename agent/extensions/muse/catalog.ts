@@ -42,7 +42,9 @@ export function museCatalog(): { models: MuseModel[]; defaultId: string } {
     }
     for (const row of catalog.rows) {
       if (!row || typeof row !== "object" || typeof row.model_id !== "string") continue;
+      // Catalog schema v3 also lists image/3D generation models (e.g. assetgen-*); they are not chat models.
       if (row.model_id.startsWith("muse-image-")) continue;
+      if (row.supports_image_generation === true || row.supports_3d_generation === true) continue;
       models.set(row.model_id, {
         id: row.model_id,
         name: typeof row.display_label === "string" ? row.display_label : row.model_id,

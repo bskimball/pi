@@ -9,7 +9,7 @@ hidden: true
 
 Fast browser automation CLI for AI agents. Chrome/Chromium via CDP with accessibility-tree snapshots and compact `@eN` element refs.
 
-Install: `npm i -g agent-browser && agent-browser install`
+Install the CLI with `npm i -g agent-browser` and make sure your npm global bin directory is on `PATH`. For Pi’s dedicated `/browser` workflow, install Google Chrome (or set `CHROME_PATH` to an existing Chrome/Chromium executable); no separate browser download is needed. For standalone use without an installed browser, run `agent-browser install`.
 
 ## Start here
 
