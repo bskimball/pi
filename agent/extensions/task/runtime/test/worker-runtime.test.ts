@@ -987,4 +987,105 @@ describe("WorkerRuntime control plane", () => {
     assert.equal(runtime.workers.has("old"), false);
     assert.equal(runtime.workers.has("current"), true);
   });
+
+  it("propagates pre-work antigravity_acp_turn model-unavailable errors into fallback retry", async () => {
+    const runtime = new WorkerRuntime<RuntimeEventWorker>();
+    const item = worker();
+    let retried = 0;
+    const h = hooks({
+      shouldRetryFallback: (w) =>
+        shouldRetryModelFallback({
+          hasNextAttempt: true,
+          fallbackInProgress: false,
+          killReason: w.killReason,
+          resultText: w.latestResult || w.latestAssistantText,
+          modelError: w.modelError,
+          activitiesStarted: w.modelAttemptUsedTools ? 1 : 0,
+        }),
+      retryFallback: async () => {
+        retried += 1;
+        return "retried";
+      },
+    });
+    assert.equal(
+      isModelFallbackError("The selected model is not available in this Antigravity session."),
+      true,
+    );
+    runtime.handleEvent(
+      item,
+      { type: "tool_execution_start", toolName: "antigravity_acp_turn", toolCallId: "t1", args: { ticket: "t1" } },
+      h,
+    );
+    assert.equal(item.modelAttemptUsedTools, false);
+    runtime.handleEvent(
+      item,
+      {
+        type: "tool_execution_end",
+        toolName: "antigravity_acp_turn",
+        toolCallId: "t1",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "The selected model is not available in this Antigravity session." }],
+          details: { checkpoint: false, acpActivity: [] },
+        },
+      },
+      h,
+    );
+    assert.equal(item.modelAttemptUsedTools, false);
+    assert.equal(item.modelError, "The selected model is not available in this Antigravity session.");
+    runtime.handleEvent(item, { type: "agent_settled" }, h);
+    assert.equal(retried, 1);
+    runtime.clearTimers(item);
+  });
+
+  it("fails instead of replaying when antigravity_acp_turn errors after doing work", () => {
+    const runtime = new WorkerRuntime<RuntimeEventWorker>();
+    const item = worker();
+    let retried = 0;
+    let failed = 0;
+    const h = hooks({
+      shouldRetryFallback: (w) =>
+        shouldRetryModelFallback({
+          hasNextAttempt: true,
+          fallbackInProgress: false,
+          killReason: w.killReason,
+          resultText: w.latestResult || w.latestAssistantText,
+          modelError: w.modelError,
+          activitiesStarted: w.modelAttemptUsedTools ? 1 : 0,
+        }),
+      retryFallback: async () => {
+        retried += 1;
+        return "retried";
+      },
+      onFailedSettlement: () => {
+        failed += 1;
+      },
+    });
+    runtime.handleEvent(
+      item,
+      { type: "tool_execution_start", toolName: "antigravity_acp_turn", toolCallId: "t2", args: { ticket: "t2" } },
+      h,
+    );
+    runtime.handleEvent(
+      item,
+      {
+        type: "tool_execution_end",
+        toolName: "antigravity_acp_turn",
+        toolCallId: "t2",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "provider unavailable" }],
+          details: { checkpoint: false, acpActivity: [{ id: "native-1", name: "edit" }] },
+        },
+      },
+      h,
+    );
+    assert.equal(item.modelAttemptUsedTools, true);
+    runtime.handleEvent(item, { type: "agent_settled" }, h);
+    assert.equal(retried, 0);
+    assert.equal(failed, 1);
+    assert.equal(item.lifecycle, "failed");
+    assert.equal(item.errors.at(-1), "provider unavailable");
+    runtime.clearTimers(item);
+  });
 });

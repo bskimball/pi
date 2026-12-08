@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { textResult } from "./worktree/internal/tool-result.ts";
 import { registerShipping } from "./worktree/internal/shipping-tool.ts";
-import { commonDir, commit, head, isAncestor, loadTask, locked, owns, registerTree, saveTree, scope, trees } from "./worktree/internal/shipping-state.ts";
+import { commonDir, commit, head, isAncestor, loadTask, locked, owns, registerTree, saveTree, scope, taskExists, trees } from "./worktree/internal/shipping-state.ts";
 
 export const WORKTREE_TOOL_NAME = "worktree";
 export const GIT_TIMEOUT_MS = 30_000;
@@ -167,7 +167,7 @@ export default function worktreeExtension(pi: ExtensionAPI): void {
       path: Type.Optional(Type.String({ description: "Worktree path for add, remove, or export; patch file path for apply." })),
       branch: Type.Optional(Type.String({ description: "Branch name for add." })),
       startPoint: Type.Optional(Type.String({ description: "Explicit starting commit/ref for add. Defaults to the task HEAD or current HEAD; dirty changes are not inherited." })),
-      task: Type.Optional(Type.String({ description: "Shipping task slug owning this writer. Requires paths within that task's scope." })),
+      task: Type.Optional(Type.String({ description: "Optional existing shipping task slug (from shipping begin). Omit for ordinary parallel-writer worktrees; when set, requires paths within that task's scope." })),
       force: Type.Optional(Type.Boolean({ description: "Use only with remove." })),
       paths: Type.Optional(Type.Array(Type.String(), { description: "Repository-relative paths assigned to this patch." })),
     }),
@@ -192,6 +192,12 @@ export default function worktreeExtension(pi: ExtensionAPI): void {
         const target = resolve(params.path?.trim() || resolve(root, "..", `${basename(root)}-worktrees`, worktreeSlug(branch)));
         if (!allowedWorktreePath(root, target)) {
           return textResult("worktree path must stay under the repository or its parent directory.", true);
+        }
+        if (params.task && !taskExists(root, params.task)) {
+          return textResult(
+            `Shipping task "${params.task}" does not exist. Omit \`task\` for an ordinary parallel-writer worktree, or call shipping(operation="begin") first.`,
+            true,
+          );
         }
         const task = params.task ? loadTask(root, params.task) : undefined;
         if (task && (task.cleaned || [task.branch, task.target].includes(branch))) throw new Error("Use a new worker branch for an open task, never its outcome/default branch.");

@@ -78,6 +78,16 @@ describe("worktree extension", () => {
     assert.equal(removed.isError, false, text(removed));
   });
 
+  it("explains how to omit task when shipping task does not exist", async () => {
+    const root = fixture();
+    const execute = tool();
+    const target = join(root, ".pi-worktrees", "missing-task");
+    const added = await execute("1", { operation: "add", path: target, branch: "pi/missing-task", task: "no-such-task" }, new AbortController().signal, undefined, { cwd: root });
+    assert.equal(added.isError, true);
+    assert.match(text(added), /Shipping task "no-such-task" does not exist/);
+    assert.match(text(added), /Omit `task`/);
+  });
+
   it("exports and applies a scoped patch including untracked files", async () => {
     const root = fixture();
     const execute = tool();

@@ -1,12 +1,11 @@
 ---
 name: scribe
 description: Editorial writing specialist for blog posts, articles, documentation narratives, READMEs, changelogs, guides, launch copy, essays, and polished long-form prose, including Markdown docs inside code repositories.
-model: agy-acp/gemini-4-argon
+model: agy-acp/gemini-4-neon
 fallbackModels:
   - claude-bridge/claude-sonnet-5-5
   - openai/gpt-6.1-terra
   - 'cloudflare-workers-ai/@cf/moonshotai/kimi-k2.6'
-  - openai/gpt-6.1-terra
 thinking: medium
 tools: read, ffgrep, fffind, ls, bash, edit, write
 inheritSkills: true

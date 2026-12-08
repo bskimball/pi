@@ -948,7 +948,31 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
     return [...live, ...history].slice(0, 8);
   };
 
-  const syncFleetWidget = (_ctx?: ExtensionContext) => {
+  let uiCtx: ExtensionContext | undefined;
+  let lastAsyncTasksStatus: string | undefined;
+
+  // Report active background workers to non-TUI hosts (e.g. Apex Desktop RPC)
+  // so idle-runtime eviction does not kill the parent session while workers run.
+  const syncAsyncTasksStatus = (ctx?: ExtensionContext) => {
+    if (ctx) uiCtx = ctx;
+    const target = ctx ?? uiCtx;
+    if (!target?.ui?.setStatus || target.mode === "tui") return;
+    let active = 0;
+    for (const worker of workers.values()) {
+      if (!worker.closed && isLiveLifecycle(worker.lifecycle)) active += 1;
+    }
+    const next = active > 0 ? (active === 1 ? "1 task" : `${active} tasks`) : undefined;
+    if (next === lastAsyncTasksStatus) return;
+    lastAsyncTasksStatus = next;
+    try {
+      target.ui.setStatus("async-tasks", next);
+    } catch {
+      // Ignore stale UI context during reload/shutdown.
+    }
+  };
+
+  const syncFleetWidget = (ctx?: ExtensionContext) => {
+    syncAsyncTasksStatus(ctx);
     const items: FleetSnapshotItem[] = snapshotFleetItems();
     // Fleet consumers remount an Apex widget when a snapshot changes. Keep the
     // key structural: lastEventAt advances for every RPC delta, including the
@@ -4884,7 +4908,8 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
     });
     dispatchSeq = 0;
     dispatchWaitWakes.clear();
-    syncFleetWidget();
+    lastAsyncTasksStatus = undefined;
+    syncFleetWidget(ctx);
   });
 
   pi.on("session_shutdown", (_event, _ctx: ExtensionContext) => {
@@ -4908,6 +4933,9 @@ This is the supported checkpoint/interaction seam: Pi RPC exposes extension_ui_r
         worker.pinnedInvalidate = undefined;
       }
       workers.clear();
+      syncAsyncTasksStatus();
+      uiCtx = undefined;
+      lastAsyncTasksStatus = undefined;
       lastFleetKey = "";
       publishFleetSnapshot([]);
     }

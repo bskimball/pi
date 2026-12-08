@@ -191,7 +191,7 @@ export interface ModelFallbackState {
 }
 
 const MODEL_FALLBACK_ERROR_PATTERN =
-  /\b(?:auth[_ -]?unavailable|no auth available|no api key(?: found)?|unauthori[sz]ed|forbidden|authentication(?: failed| unavailable)?|invalid api key|model (?:not found|unavailable|[`"'][^`"'\r\n]+[`"'] does not exist)|provider (?:unavailable|returned (?:an )?error)|overloaded|rate.?limit(?:ed)?|too many requests|service.?unavailable|server.?error|internal.?error|(?:http\s*)?(?:429|500|502|503|504|524))\b/i;
+  /\b(?:auth[_ -]?unavailable|no auth available|no api key(?: found)?|unauthori[sz]ed|forbidden|authentication(?: failed| unavailable)?|invalid api key|model (?:not found|unavailable|is not available|[`"'][^`"'\r\n]+[`"'] does not exist)|provider (?:unavailable|returned (?:an )?error)|overloaded|rate.?limit(?:ed)?|too many requests|service.?unavailable|server.?error|internal.?error|(?:http\s*)?(?:429|500|502|503|504|524))\b/i;
 
 /** True only for terminal provider/model failures where another configured
  * model can reasonably succeed. Tool, implementation, context, and control
@@ -653,7 +653,9 @@ export class WorkerRuntime<TWorker extends RuntimeWorker> {
         break;
       }
       case "tool_execution_start": {
-        worker.modelAttemptUsedTools = true;
+        if (event.toolName !== "antigravity_acp_turn") {
+          worker.modelAttemptUsedTools = true;
+        }
         const callId =
           event.toolCallId == null ? undefined : String(event.toolCallId);
         worker.ledger.start(
@@ -668,6 +670,39 @@ export class WorkerRuntime<TWorker extends RuntimeWorker> {
         const callId =
           event.toolCallId == null ? undefined : String(event.toolCallId);
         const activity = worker.ledger.end(callId, Boolean(event.isError));
+        if (event.toolName === "antigravity_acp_turn") {
+          const result = event.result as
+            | {
+                content?: Array<{ type?: string; text?: string }>;
+                details?: {
+                  acpActivity?: unknown[];
+                  nestedCalls?: unknown[];
+                  acpReply?: boolean;
+                };
+              }
+            | undefined;
+          const details = result?.details;
+          const didWork =
+            !event.isError ||
+            Boolean(details?.acpReply) ||
+            (Array.isArray(details?.acpActivity) && details.acpActivity.length > 0) ||
+            (Array.isArray(details?.nestedCalls) && details.nestedCalls.length > 0);
+          if (didWork) {
+            worker.modelAttemptUsedTools = true;
+          }
+          if (event.isError) {
+            const text = Array.isArray(result?.content)
+              ? result.content
+                  .filter((part) => part?.type === "text" && typeof part.text === "string")
+                  .map((part) => part.text!.trim())
+                  .filter(Boolean)
+                  .join("\n")
+              : "";
+            const error = text || "Antigravity ACP turn failed";
+            worker.modelError = error;
+            this.pushError(worker, error);
+          }
+        }
         if (activity) {
           const previous = worker.lastFailedTool;
           if (event.isError) {

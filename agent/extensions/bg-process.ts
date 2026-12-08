@@ -239,6 +239,29 @@ export default function (pi: ExtensionAPI) {
     drainSettledNotifications();
   };
 
+  let uiCtx: ExtensionContext | undefined;
+  let lastBgJobsStatus: string | undefined;
+
+  // Report active non-persistent background jobs to non-TUI hosts (e.g. Apex
+  // Desktop RPC) so idle-runtime eviction does not kill the parent session.
+  const syncBgJobsStatus = (ctx?: ExtensionContext) => {
+    if (ctx) uiCtx = ctx;
+    const target = ctx ?? uiCtx;
+    if (!target?.ui?.setStatus || target.mode === "tui") return;
+    let active = 0;
+    for (const { item: job } of jobs.entries()) {
+      if (!job.persistent && job.status === "running") active += 1;
+    }
+    const next = active > 0 ? (active === 1 ? "1 job" : `${active} jobs`) : undefined;
+    if (next === lastBgJobsStatus) return;
+    lastBgJobsStatus = next;
+    try {
+      target.ui.setStatus("bg-jobs", next);
+    } catch {
+      // Ignore stale UI context during reload/shutdown.
+    }
+  };
+
   const settleJob = (
     job: BgJob,
     status: Exclude<JobStatus, "running">,
@@ -252,6 +275,7 @@ export default function (pi: ExtensionAPI) {
     job.signal = signal;
     job.child = undefined;
     mirror?.settled(job.id, status, exitCode, signal);
+    syncBgJobsStatus();
     pruneSettled();
     maybeNotifySettled(job);
   };
@@ -539,6 +563,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       attachChild(job, child);
+      syncBgJobsStatus(ctx);
       mirror?.started(job);
 
       // Detached POSIX children should not keep the parent event loop only via
@@ -689,7 +714,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     shuttingDown = false;
+    lastBgJobsStatus = undefined;
     refreshPersistentJobs(ctx);
+    syncBgJobsStatus(ctx);
   });
 
   // Busy gate is start → settled only. Do not clear on agent_end: Pi may still
@@ -718,6 +745,9 @@ export default function (pi: ExtensionAPI) {
       }
     } finally {
       jobs.clear();
+      syncBgJobsStatus();
+      uiCtx = undefined;
+      lastBgJobsStatus = undefined;
       persistentMirror?.clear();
       apexStopped.clear();
       mirror?.dispose();
