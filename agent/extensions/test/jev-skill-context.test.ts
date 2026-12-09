@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it, type TestContext } from "node:test";
+import type { ExtensionAPI, ExtensionContext, ExtensionHandler, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
+import registerJev from "../jev/index.ts";
 import type { JevAnswer } from "../jev/internal/client.ts";
 import { buildSkillBreadthQuestion, buildSkillRelevanceQuestions, formatSkillAdvisory, resolveSkillChoice, resolveSkillSuggestions, type SkillCandidate, type SkillRouterPolicy } from "../jev/internal/skill-router.ts";
 import { collectFindings } from "../jev/internal/code-judge.ts";
@@ -16,6 +21,87 @@ const WORK_AGENTS = `stuff before
 | Mail, calendar, Teams, Graph execution via \`@bdk/microsoft-graph\` | [.agents/skills/m365/SKILL.md](.agents/skills/m365/SKILL.md) |
 | Autotask CLI, preview/apply, tickets, time, opportunities | [.agents/skills/autotask/SKILL.md](.agents/skills/autotask/SKILL.md) |
 `;
+
+describe("Jev task_wait advisory", () => {
+  function setup(t: TestContext, authenticated: boolean) {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-jev-audit-"));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const previousApiKey = process.env.TYPESAFE_API_KEY;
+    process.env.PI_CODING_AGENT_DIR = cwd;
+    delete process.env.TYPESAFE_API_KEY;
+    t.after(() => {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      if (previousApiKey !== undefined) process.env.TYPESAFE_API_KEY = previousApiKey;
+    });
+
+    const modelLookup = t.mock.fn(() => ({}));
+    const classify = t.mock.fn(async (_model: unknown, context: { questions: Record<string, unknown> }) => ({
+      stopReason: "stop",
+      model: "jev-test",
+      answers: Object.fromEntries(Object.keys(context.questions).map((id) => [id, {
+        type: "bool", probability: id === "touches_security_boundary" ? 0.95 : 0.1,
+      }])),
+    }));
+    const ctx = {
+      cwd,
+      modelRegistry: { getModelOfType: modelLookup, getProviderAuthStatus: () => ({ configured: authenticated }), classify },
+    } as unknown as ExtensionContext;
+    type ResultHandler = ExtensionHandler<ToolResultEvent, ToolResultEventResult>;
+    let onResult: ResultHandler | undefined;
+    const on = (name: string, handler: ResultHandler) => { if (name === "tool_result") onResult = handler; };
+    registerJev({ on, registerTool() {}, registerMessageRenderer() {}, registerEntryRenderer() {}, appendEntry() {} } as unknown as ExtensionAPI);
+    assert.ok(onResult);
+    const handler = onResult;
+    const emitWait = async (text: string, reportStatus?: string) => {
+      const output = await handler({
+        type: "tool_result", toolName: "task_wait", toolCallId: "wait-1", input: {}, isError: false,
+        content: [{ type: "text", text }],
+        details: { worker: { id: "worker-1", generation: 1, mission: "Verify the result" }, reportStatus },
+      }, ctx);
+      const hint = output?.content?.at(-1);
+      return hint?.type === "text" ? hint.text : undefined;
+    };
+    return { cwd, modelLookup, classify, emitWait, logPath: join(cwd, "logs", "pi-jev.jsonl") };
+  }
+
+  const settled = `--- result ---\n${"The worker verified the recorded result. ".repeat(6)}`;
+
+  it("does not evaluate or log with missing config, but still advises on polling and broken reports", async (t) => {
+    const { modelLookup, classify, emitWait, logPath } = setup(t, false);
+    assert.equal(await emitWait(settled), undefined);
+    assert.equal(await emitWait("timeout"), undefined);
+    assert.equal(await emitWait("timeout"), undefined);
+    assert.match(await emitWait("timeout") ?? "", /3 consecutive timeout heartbeats/);
+    assert.match(await emitWait(settled, "invalid") ?? "", /worker reply is invalid/);
+    assert.equal(await emitWait("timeout"), undefined);
+    assert.deepEqual({
+      modelLookups: modelLookup.mock.callCount(),
+      classifications: classify.mock.callCount(),
+      auditLogExists: existsSync(logPath),
+    }, { modelLookups: 0, classifications: 0, auditLogExists: false });
+  });
+
+  for (const [features, questions] of [
+    [["taskWaitAudit"], ["concrete_outcome", "matches_mission"]],
+    [["oracleTrigger"], ["touches_security_boundary"]],
+    [["taskWaitAudit", "oracleTrigger"], ["concrete_outcome", "matches_mission", "touches_security_boundary"]],
+  ] as const) {
+    it(`evaluates once with only the questions enabled by ${features.join(" and ")}`, async (t) => {
+      const { cwd, classify, emitWait, logPath } = setup(t, true);
+      writeFileSync(join(cwd, "jev.json"), JSON.stringify(Object.fromEntries(features.map((feature) => [feature, { enabled: true }]))));
+      const hint = await emitWait(settled) ?? "";
+      assert.equal(classify.mock.callCount(), 1);
+      assert.deepEqual(Object.keys(classify.mock.calls[0]!.arguments[1].questions), questions);
+      assert.equal(hint.includes("rather than a concrete outcome"), features.some((feature) => feature === "taskWaitAudit"));
+      assert.equal(hint.includes("Jev review hint"), features.some((feature) => feature === "oracleTrigger"));
+      const row = JSON.parse(readFileSync(logPath, "utf8"));
+      assert.equal(row.source, "task-wait-audit");
+      assert.equal(row.status, "success");
+    });
+  }
+});
 
 describe("extractWorkflowIndex", () => {
   it("returns the skills section of the deepest project context file", () => {

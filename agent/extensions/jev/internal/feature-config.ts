@@ -32,6 +32,7 @@ export interface JevFeatureConfig {
   todoEvidence: FeatureSettings;
   memoryTriage: FeatureSettings;
   oracleTrigger: FeatureSettings;
+  taskWaitAudit: FeatureSettings;
 }
 
 export const FEATURE_DEFAULTS: JevFeatureConfig = {
@@ -41,6 +42,7 @@ export const FEATURE_DEFAULTS: JevFeatureConfig = {
   todoEvidence: { enabled: false, threshold: 0.8, deadlineMs: 2500 },
   memoryTriage: { enabled: false, threshold: 0.8, deadlineMs: 2500 },
   oracleTrigger: { enabled: false, threshold: 0.8, deadlineMs: 2500 },
+  taskWaitAudit: { enabled: false, threshold: 0.8, deadlineMs: 2500 },
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -87,6 +89,7 @@ function defaults(): JevFeatureConfig {
     todoEvidence: { ...FEATURE_DEFAULTS.todoEvidence },
     memoryTriage: { ...FEATURE_DEFAULTS.memoryTriage },
     oracleTrigger: { ...FEATURE_DEFAULTS.oracleTrigger },
+    taskWaitAudit: { ...FEATURE_DEFAULTS.taskWaitAudit },
   };
 }
 
@@ -108,6 +111,7 @@ export function loadFeatureConfig(): JevFeatureConfig {
       todoEvidence: featureSettings(parsed.todoEvidence, FEATURE_DEFAULTS.todoEvidence),
       memoryTriage: featureSettings(parsed.memoryTriage, FEATURE_DEFAULTS.memoryTriage),
       oracleTrigger: featureSettings(parsed.oracleTrigger, FEATURE_DEFAULTS.oracleTrigger),
+      taskWaitAudit: featureSettings(parsed.taskWaitAudit, FEATURE_DEFAULTS.taskWaitAudit),
     };
   } catch {
     return defaults();

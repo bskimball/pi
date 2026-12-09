@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -10,6 +11,35 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { MAX_LOG_BYTES, rotateIfNeeded } from "../crash-logger/internal/log-rotate.ts";
+
+it("recognizes model probes by their cwd basename on Windows and POSIX", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-probe-test-"));
+  const previousStateDir = process.env.PI_TERMINAL_WATCHDOG_STATE_DIR;
+  // Importing the logger writes a startup breadcrumb; keep it out of the live state directory.
+  process.env.PI_TERMINAL_WATCHDOG_STATE_DIR = directory;
+  try {
+    const { isModelProbeCwd } = await import("../crash-logger.ts");
+    for (const cwd of [
+      String.raw`C:\Users\bskim\AppData\Local\Temp\apex-pi-model-probe-inJIT0`,
+      "/tmp/apex-pi-model-probe-inJIT0",
+      "/tmp/APEX-PI-MODEL-PROBE-inJIT0/",
+    ]) {
+      assert.equal(isModelProbeCwd(cwd), true, cwd);
+    }
+    for (const cwd of [
+      String.raw`C:\Users\bskim\.pi`,
+      String.raw`C:\Users\bskim\Work`,
+      "/tmp/apex-pi-model-probe-inJIT0/workspace",
+      "/tmp/not-apex-pi-model-probe-inJIT0",
+    ]) {
+      assert.equal(isModelProbeCwd(cwd), false, cwd);
+    }
+  } finally {
+    if (previousStateDir === undefined) delete process.env.PI_TERMINAL_WATCHDOG_STATE_DIR;
+    else process.env.PI_TERMINAL_WATCHDOG_STATE_DIR = previousStateDir;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 describe("crash log rotation", () => {
   it("renames the complete active log instead of rewriting it in place", () => {

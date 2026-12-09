@@ -68,20 +68,54 @@ export class LspManager {
   private clients = new Map<string, LspClient>();
   /** Shared start promises (not tied to a single caller's AbortSignal). */
   private starting = new Map<string, Promise<LspClient>>();
-  private userConfig: LspUserConfig = {};
   private cwd = process.cwd();
+  private userConfig: LspUserConfig = loadUserConfig(this.cwd);
+  /** Cache both successful and failed resolutions for this cwd/session. */
+  private servers = new Map<LanguageKey, {
+    server: ResolvedServer;
+    command: ReturnType<typeof firstResolvable>;
+  }>();
   /** True after dispose until rearm(); blocks new work and client inserts. */
   private shutDown = false;
 
   setCwd(cwd: string): void {
-    this.cwd = cwd;
-    this.userConfig = loadUserConfig(cwd);
+    if (cwd !== this.cwd) this.resetWorkspace(cwd);
   }
 
   /** Re-enable the manager after session_shutdown (session_start). */
-  rearm(cwd?: string): void {
+  rearm(cwd = this.cwd): void {
     this.shutDown = false;
-    if (cwd) this.setCwd(cwd);
+    this.resetWorkspace(cwd);
+  }
+
+  private resetWorkspace(cwd: string): void {
+    this.cwd = cwd;
+    this.userConfig = loadUserConfig(cwd);
+    this.servers.clear();
+  }
+
+  private serverFor(key: LanguageKey) {
+    const cached = this.servers.get(key);
+    if (cached) return cached;
+    const server = resolveServer(key, this.userConfig);
+    // Explicit relative commands resolve against the trusted config directory;
+    // bare names search PATH only (never project root).
+    const command = server.enabled
+      ? firstResolvable(server.candidates, this.userConfig.configDir)
+      : undefined;
+    const entry = { server, command };
+    this.servers.set(key, entry);
+    return entry;
+  }
+
+  private hasAvailableServer(key: LanguageKey): boolean {
+    return this.serverFor(key).command !== undefined;
+  }
+
+  hasServerForPath(filePath: string): boolean {
+    if (this.shutDown) return false;
+    const lang = languageForPath(filePath);
+    return lang !== undefined && this.hasAvailableServer(lang.key);
   }
 
   get isDisposed(): boolean {
@@ -90,6 +124,7 @@ export class LspManager {
 
   async dispose(): Promise<void> {
     this.shutDown = true;
+    this.servers.clear();
     const clients = [...this.clients.values()];
     const startups = [...this.starting.values()];
     this.clients.clear();
@@ -170,9 +205,17 @@ export class LspManager {
     languageKey: LanguageKey,
     signal?: AbortSignal,
   ): Promise<{ client: LspClient; root: string; server: ResolvedServer }> {
-    const server = resolveServer(languageKey, this.userConfig);
+    const { server, command: resolved } = this.serverFor(languageKey);
     if (!server.enabled) {
       throw new Error(`Language server for ${languageKey} is disabled in lsp.json.`);
+    }
+
+    if (!resolved) {
+      const tried = server.candidates.map((c) => c.command).join(", ");
+      throw new Error(
+        `No language server found for ${server.key} (tried: ${tried}). ${server.missingHint} ` +
+          "Start a new session to refresh server availability.",
+      );
     }
 
     const root = detectRoot(filePath, this.cwd, languageKey, server.rootMarkers);
@@ -191,7 +234,7 @@ export class LspManager {
     let pending = this.starting.get(mapKey);
     if (!pending) {
       // Shared start is NOT tied to any single caller's AbortSignal.
-      pending = this.startClient(mapKey, root, server);
+      pending = this.startClient(mapKey, root, server, resolved);
       this.starting.set(mapKey, pending);
       // Consume both settle paths for map cleanup. Do not use void promise.finally():
       // a rejecting finally-derived promise becomes an unhandledRejection when voided.
@@ -216,17 +259,8 @@ export class LspManager {
     mapKey: string,
     root: string,
     server: ResolvedServer,
+    resolved: NonNullable<ReturnType<typeof firstResolvable>>,
   ): Promise<LspClient> {
-    // Explicit relative commands resolve against the trusted config file directory.
-    // Bare names search PATH only (never project root).
-    const resolved = firstResolvable(server.candidates, this.userConfig.configDir);
-    if (!resolved) {
-      const tried = server.candidates.map((c) => c.command).join(", ");
-      throw new Error(
-        `No language server found for ${server.key} (tried: ${tried}). ${server.missingHint}`,
-      );
-    }
-
     if (this.shutDown) throw new Error("LSP manager shut down during server start.");
 
     const t = timeouts(this.userConfig);
@@ -376,9 +410,7 @@ export class LspManager {
       const all: string[] = [];
       for (const key of order) {
         if (signal?.aborted) throw new Error("LSP operation aborted.");
-        const server = resolveServer(key, this.userConfig);
-        if (!server.enabled) continue;
-        if (!firstResolvable(server.candidates, this.userConfig.configDir)) continue;
+        if (!this.hasAvailableServer(key)) continue;
         try {
           const { client } = await this.clientFor(anchorPath, key, signal);
           const result = await client.request("workspace/symbol", { query }, undefined, signal);
@@ -633,9 +665,7 @@ export class LspManager {
     const collected: NormalizedSymbol[] = [];
     for (const key of keys) {
       if (signal?.aborted) throw new Error("LSP operation aborted.");
-      const server = resolveServer(key, this.userConfig);
-      if (!server.enabled) continue;
-      if (!firstResolvable(server.candidates, this.userConfig.configDir)) continue;
+      if (!this.hasAvailableServer(key)) continue;
       try {
         const { client } = await this.clientFor(anchorPath, key, signal);
         const result = await client.request("workspace/symbol", { query }, undefined, signal);

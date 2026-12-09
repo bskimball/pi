@@ -895,9 +895,10 @@ export default function (pi: ExtensionAPI): void {
       if (statusNote) advisories.push(statusNote);
 
       const broken = audit.reportStatus === "missing" || audit.reportStatus === "invalid";
-      if (!broken && audit.reportBody.trim().length >= 200 && audit.mission.trim().length > 0) {
+      const { taskWaitAudit, oracleTrigger } = config;
+      if ((taskWaitAudit.enabled || oracleTrigger.enabled) && !broken && audit.reportBody.trim().length >= 200 && audit.mission.trim().length > 0) {
         const report = audit.reportBody.length > 6000 ? audit.reportBody.slice(audit.reportBody.length - 6000) : audit.reportBody;
-        const auditQuestions: Record<string, JevQuestion> = {
+        const auditQuestions: Record<string, JevQuestion> = taskWaitAudit.enabled ? {
           concrete_outcome: {
             type: "noul",
             instructions: "Does this report state a concrete outcome or conclusion, rather than only describing what was attempted?",
@@ -906,11 +907,13 @@ export default function (pi: ExtensionAPI): void {
             type: "noul",
             instructions: "Is this report about the stated mission topic?",
           },
-        };
-        if (config.oracleTrigger.enabled) Object.assign(auditQuestions, buildOracleTriggerQuestions());
-        const auditDeadline = config.oracleTrigger.enabled
-          ? Math.min(config.oracleTrigger.deadlineMs, CLASSIFIER_DEADLINE_MS)
-          : CLASSIFIER_DEADLINE_MS;
+        } : {};
+        if (oracleTrigger.enabled) Object.assign(auditQuestions, buildOracleTriggerQuestions());
+        const auditDeadline = Math.min(
+          CLASSIFIER_DEADLINE_MS,
+          taskWaitAudit.enabled ? taskWaitAudit.deadlineMs : CLASSIFIER_DEADLINE_MS,
+          oracleTrigger.enabled ? oracleTrigger.deadlineMs : CLASSIFIER_DEADLINE_MS,
+        );
         const outcome = await evaluateAdvisory(
           `mission:\n${audit.mission}\n\nreport:\n${report}`,
           auditQuestions,
@@ -939,8 +942,8 @@ export default function (pi: ExtensionAPI): void {
           if (matches?.type === "noul" && matches.noul < 0.3) {
             advisories.push(`Jev: report does not appear to address the stated mission (noul=${matches.noul}).`);
           }
-          const oracleFindings = config.oracleTrigger.enabled
-            ? collectOracleTriggerFindings(outcome.answers, config.oracleTrigger.threshold)
+          const oracleFindings = oracleTrigger.enabled
+            ? collectOracleTriggerFindings(outcome.answers, oracleTrigger.threshold)
             : [];
           const oracleHint = formatOracleTriggerAdvisory(oracleFindings);
           if (oracleHint) {
@@ -962,7 +965,7 @@ export default function (pi: ExtensionAPI): void {
             inputTokens: outcome.usage.input_tokens,
             outputTokens: outcome.usage.output_tokens,
             findings: oracleFindings.map(({ id, probability }) => ({ id, probability })),
-            thresholds: config.oracleTrigger.enabled ? { oracle: config.oracleTrigger.threshold } : undefined,
+            thresholds: oracleTrigger.enabled ? { oracle: oracleTrigger.threshold } : undefined,
             toolCallId: event.toolCallId,
           });
           publishStatus(ctx, advisoryMeter, outcome, auditHit ? "report finding" : "no findings");

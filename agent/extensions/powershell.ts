@@ -506,6 +506,7 @@ export async function executePowerShell(
           "-NoLogo",
           "-NoProfile",
           "-NonInteractive",
+          ...(isWin ? ["-ExecutionPolicy", "Bypass"] : []),
           "-File",
           scriptPath!,
         ],

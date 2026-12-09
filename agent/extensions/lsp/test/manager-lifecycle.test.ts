@@ -26,6 +26,42 @@ describe("manager lifecycle", () => {
     assert.equal(manager.isDisposed, false);
   });
 
+  it("caches missing servers across paths and calls until cwd changes or rearm", async () => {
+    const workspace = join(dir, "availability");
+    const configDir = join(workspace, ".pi");
+    mkdirSync(configDir, { recursive: true });
+    const bin = join(configDir, "server");
+    writeFileSync(join(configDir, "lsp.json"), JSON.stringify({
+      servers: {
+        typescript: { command: "./server" },
+        go: { command: process.execPath },
+      },
+    }));
+
+    const manager = new LspManager();
+    manager.setCwd(workspace);
+    try {
+      assert.equal(manager.hasServerForPath("main.ts"), false);
+      assert.equal(manager.hasServerForPath("main.go"), true);
+      writeFileSync(bin, "");
+      manager.setCwd(workspace);
+      assert.equal(manager.hasServerForPath("main.js"), false);
+      const result = await manager.execute({ operation: "diagnostics", path: "main.ts" });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /No language server found for typescript/);
+
+      manager.rearm();
+      assert.equal(manager.hasServerForPath("main.ts"), true);
+      rmSync(bin);
+      manager.setCwd(dir);
+      manager.setCwd(workspace);
+      assert.equal(manager.hasServerForPath("main.ts"), false);
+    } finally {
+      await manager.dispose();
+    }
+    assert.equal(manager.hasServerForPath("main.go"), false);
+  });
+
   it("shared startup: one caller's abort does not reject the shared promise for others", async () => {
     // Unit-level raceAbort contract used by clientFor for shared starts.
     let settle!: (value: string) => void;
@@ -45,16 +81,16 @@ describe("manager lifecycle", () => {
   });
 
   it("failed shared startup is handled without unhandledRejection", async () => {
-    const workspace = join(dir, "no-server");
+    const workspace = join(dir, "failed-start");
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(workspace, "main.go"), "package main\n");
-    // Force go server to a missing bare command (PATH-only; will fail start).
+    // Resolve successfully but exit during initialization to exercise startup cleanup.
     mkdirSync(join(workspace, ".pi"), { recursive: true });
     writeFileSync(
       join(workspace, ".pi", "lsp.json"),
       JSON.stringify({
         servers: {
-          go: { command: "pi-lsp-definitely-missing-server-xyz", args: [] },
+          go: { command: process.execPath, args: ["-e", "process.exit(1)"] },
         },
       }),
     );
@@ -73,7 +109,7 @@ describe("manager lifecycle", () => {
         path: join(workspace, "main.go"),
       });
       assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /No language server found|Failed to initialize|not found/i);
+      assert.match(result.content[0].text, /Failed to initialize go language server/i);
 
       // Allow any stray microtasks from map cleanup to run.
       await new Promise((r) => setTimeout(r, 50));

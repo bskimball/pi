@@ -245,7 +245,7 @@ export default function (pi: ExtensionAPI): void {
     name: "fetch_content", label: "Fetch Content",
     description: "Fetch readable text from one or more public HTTP(S) pages. Stores complete fetched content temporarily for get_search_content.",
     parameters: Type.Object({
-      url: Type.Optional(Type.String()), urls: Type.Optional(Type.Array(Type.String())), forceClone: Type.Optional(Type.Boolean()), prompt: Type.Optional(Type.String()), timestamp: Type.Optional(Type.String()), frames: Type.Optional(Type.Boolean()), model: Type.Optional(Type.String()),
+      url: Type.Optional(Type.String()), urls: Type.Optional(Type.Array(Type.String())),
     }), executionMode: "parallel",
     async execute(_id: string, params: any, signal: AbortSignal | undefined) {
       const urls = [...(params.url?.trim() ? [params.url.trim()] : []), ...(params.urls ?? []).map((url: string) => url.trim()).filter(Boolean)];

@@ -42,7 +42,12 @@ function errorText(value: unknown): string {
   }
 }
 
-function processMetadata(): string {
+export function isModelProbeCwd(cwd: string): boolean {
+  // win32.basename recognizes both slash styles on every platform.
+  return /^apex-pi-model-probe-/i.test(path.win32.basename(cwd));
+}
+
+function processMetadata(cwd: string): string {
   const subagent = process.env.PI_SUBAGENT === "1";
   const processKind = subagent ? "subagent" : "main Pi";
   const subagentDetails = subagent
@@ -51,7 +56,7 @@ function processMetadata(): string {
   return [
     `kind=${processKind}${subagentDetails}`,
     `pid=${process.pid} ppid=${process.ppid} node=${process.version} platform=${process.platform}`,
-    `cwd=${process.cwd()}`,
+    `cwd=${cwd}`,
     `entrypoint=${JSON.stringify(process.argv[1] ?? "unknown")} argc=${Math.max(0, process.argv.length - 2)}`,
     `terminal=${JSON.stringify({
       TERM: process.env.TERM,
@@ -66,11 +71,13 @@ function processMetadata(): string {
 
 function appendToLog(logName: string, kind: string, value: unknown): void {
   try {
+    const cwd = process.cwd();
+    if (logName === "pi-lifecycle.log" && isModelProbeCwd(cwd)) return;
     const logPath = path.join(os.homedir(), ".pi", "agent", "logs", logName);
     const body = [
       "",
       `=== ${kind} at ${new Date().toISOString()} ===`,
-      processMetadata(),
+      processMetadata(cwd),
       errorText(value),
       "",
     ].join("\n");

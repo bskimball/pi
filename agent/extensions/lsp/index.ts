@@ -6,7 +6,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { statSync } from "node:fs";
 import { Type } from "typebox";
 import { LspManager } from "./manager.ts";
-import { languageForPath } from "./paths.ts";
 import { collectEditPaths, shouldDiagnosePostEdit } from "./post-edit.ts";
 
 const OPERATIONS = [
@@ -39,10 +38,11 @@ export default function (pi: ExtensionAPI): void {
     let remaining = 8_000;
     for (const path of collectEditPaths(event.input, cwd).slice(0, 4)) {
       try {
-        if (statSync(path).isDirectory() || !languageForPath(path)) continue;
+        if (statSync(path).isDirectory()) continue;
       } catch {
         continue;
       }
+      if (!manager.hasServerForPath(path)) continue;
       const result = await manager.execute(
         { operation: "diagnostics", path, limit: 20 },
         undefined,
@@ -69,7 +69,8 @@ export default function (pi: ExtensionAPI): void {
     label: "LSP",
     description: [
       "On-demand semantic navigation via language servers already on PATH.",
-      "Languages: TypeScript/JavaScript (typescript-language-server), Python (pyright-langserver), Go (gopls), PHP (phpactor or intelephense), Rust (rust-analyzer), Zig (zls).",
+      "Supported when a server is available: TypeScript/JavaScript (typescript-language-server), Python (pyright-langserver), Go (gopls), PHP (phpactor or intelephense), Rust (rust-analyzer), Zig (zls).",
+      "Server availability is cached until the working directory changes or a new session starts.",
       "Operations:",
       "- definition: go to definition at path/line/column (1-based).",
       "- references: find references at path/line/column; includeDeclaration defaults true.",

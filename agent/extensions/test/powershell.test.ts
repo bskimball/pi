@@ -152,6 +152,18 @@ describe("executePowerShell", () => {
     assert.equal(result.fullOutputPath, undefined);
   });
 
+  it("runs Windows scripts with a process policy of Bypass", {
+    skip: process.platform !== "win32" || !executable,
+  }, async () => {
+    const result = await executePowerShell(
+      "Get-ExecutionPolicy -Scope Process",
+      process.cwd(),
+      { executable, env: { ...process.env, PSExecutionPolicyPreference: "Restricted" } },
+    );
+    assert.equal(result.exitCode, 0, result.output);
+    assert.equal(result.output.trim(), "Bypass");
+  });
+
   itIfPs("runs in the requested cwd", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-ps-cwd-"));
     writeFileSync(join(dir, "marker.txt"), "marker", "utf8");
