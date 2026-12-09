@@ -1,8 +1,7 @@
 // Native subscription quota observations and persisted worker circuit health.
 // Failed probes retain their original observation age; unknown quota is not exhaustion.
-import { constants, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { access, stat } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -77,57 +76,6 @@ async function museUsage(timeout: number): Promise<unknown> {
   return JSON.parse(stdout);
 }
 
-async function agyUsage(home: string, timeout: number): Promise<unknown> {
-  let binary = process.env.PI_AGY_BIN?.trim();
-  if (!binary) {
-    const windows = process.platform === "win32";
-    // Quoted Windows PATH entries can contain semicolons.
-    const dirs = windows
-      ? [process.env.Path, process.env.PATH].flatMap(path => path?.match(/(?:[^;"]|"[^"]*")+/gu) ?? [])
-        .map(dir => dir.replace(/^"(.*)"$/u, "$1"))
-      : (process.env.PATH ?? "").split(delimiter);
-    if (windows && process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, "agy", "bin"));
-    if (!windows) dirs.push(join(home, ".local", "bin"));
-    for (const dir of new Set(dirs)) {
-      if (!isAbsolute(dir)) continue;
-      const candidate = join(dir, windows ? "agy.exe" : "agy");
-      try {
-        if (!(await stat(candidate)).isFile()) continue;
-        await access(candidate, constants.X_OK);
-        binary = candidate;
-        break;
-      } catch { /* Try the next installation directory. */ }
-    }
-  }
-  if (!binary) throw new Error("Antigravity CLI unavailable");
-  const { stdout } = await promisify(execFile)(binary, ["usage", "--json"], {
-    cwd: home, shell: false, windowsHide: true, timeout, maxBuffer: 64 * 1024,
-  });
-  return JSON.parse(stdout);
-}
-
-function agyRemaining(usage: any): number {
-  const groups = usage?.command?.data?.groups;
-  if (usage?.status !== "SUCCESS" || !Array.isArray(groups)) throw new Error("No Antigravity usage groups");
-  let hasGeminiBucket = false;
-  let gemini = Infinity;
-  let anyBucket = Infinity;
-  for (const group of groups) {
-    if (!Array.isArray(group?.buckets)) continue;
-    for (const bucket of group.buckets) {
-      const isGemini = bucket?.id === "gemini-weekly" || bucket?.id === "gemini-5h";
-      hasGeminiBucket ||= isGemini;
-      const fraction = bucket?.remaining_fraction;
-      if (!isUsagePercent(fraction) || fraction > 1) continue;
-      if (isGemini) gemini = Math.min(gemini, fraction);
-      anyBucket = Math.min(anyBucket, fraction);
-    }
-  }
-  const remaining = hasGeminiBucket ? gemini : anyBucket;
-  if (!Number.isFinite(remaining)) throw new Error("No Antigravity usage buckets");
-  return remaining * 100;
-}
-
 function grokNumber(value: unknown): number | undefined {
   const number = typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : value;
   return typeof number === "number" && Number.isFinite(number) ? number : undefined;
@@ -147,7 +95,6 @@ export async function syncQuotaSnapshot(options: {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   museUsage?: (timeout: number) => Promise<unknown>;
-  agyUsage?: (timeout: number) => Promise<unknown>;
 } = {}): Promise<{ snapshot: QuotaSnapshot; note: string }> {
   const path = options.path ?? defaultQuotaSnapshotPath();
   const home = options.home ?? homedir();
@@ -209,13 +156,6 @@ export async function syncQuotaSnapshot(options: {
     })(),
     (async () => {
       try {
-        // Read usage only through the official CLI, never with Antigravity OAuth tokens directly.
-        const usage = await (options.agyUsage ? options.agyUsage(timeout) : agyUsage(home, timeout));
-        providers.google = observation("google", agyRemaining(usage));
-      } catch { unavailable.push("google"); }
-    })(),
-    (async () => {
-      try {
         const oauth = auth.xai;
         if (oauth?.type !== "oauth" || typeof oauth.expires !== "number" || !Number.isFinite(oauth.expires) || oauth.expires <= Date.now()) {
           throw new Error("No valid Grok OAuth credential");
@@ -271,22 +211,22 @@ export async function syncQuotaSnapshot(options: {
   // Legacy observations keep their original age even as the snapshot itself advances.
   for (const entry of [...Object.values(snapshot.providers), ...Object.values(snapshot.models ?? {})]) entry.remainingObservedAt ??= previous.updatedAt;
   saveQuotaSnapshot(snapshot, path);
-  return { snapshot, note: `native quota sync (anthropic, google, meta, openai, xai)${unavailable.length ? `; unavailable: ${unavailable.sort().join(", ")} (last-known observations retained)` : ""}` };
+  return { snapshot, note: `native quota sync (anthropic, meta, openai, xai)${unavailable.length ? `; unavailable: ${unavailable.sort().join(", ")} (last-known observations retained)` : ""}` };
 }
 
 /** Capture only recognized subscription-window headers, not generic request-rate limits. */
 export function recordQuotaHeaders(headers: Record<string, string>, provider: string, modelId: string, path = defaultQuotaSnapshotPath()): void {
-  const family = inferModelFamily(provider, modelId);
+  const key = quotaKeyForModel(provider, modelId);
   const normalized = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
-  const values = family === "anthropic"
+  const values = key === "anthropic"
     ? ["5h", "7d"].map(window => normalized[`anthropic-ratelimit-unified-${window}-utilization`]).filter(v => v !== undefined).map(v => Number(v) * 100)
-    : family === "openai"
+    : key === "openai"
       ? ["primary", "secondary"].map(window => normalized[`x-codex-${window}-used-percent`]).filter(v => v !== undefined).map(Number)
       : [];
   if (!values.length) return;
   try {
     const snapshot = readQuotaSnapshot(path);
-    snapshot.providers[family] = observation(family, remainingFromUsed(values));
+    snapshot.providers[key] = observation(key, remainingFromUsed(values));
     snapshot.updatedAt = Date.now();
     snapshot.source = "live";
     saveQuotaSnapshot(snapshot, path);
@@ -305,11 +245,15 @@ export function inferModelFamily(provider: string, modelId: string): string {
   if (combined.includes("deepseek")) return "deepseek";
   return provider.toLowerCase();
 }
+export function quotaKeyForModel(provider: string, modelId: string): string {
+  // Old snapshots store Antigravity usage under "google"; Ultra has a separate allowance.
+  return provider === "google-ai-ultra" ? provider : inferModelFamily(provider, modelId);
+}
 function quotaEntries(provider: string, modelId: string, quota: QuotaSnapshot): ProviderQuotaEntry[] {
   const modelProvider = provider === "openai-codex" ? "openai" : provider === "agy-acp" ? "antigravity" : provider;
-  const family = inferModelFamily(provider, modelId);
-  const claudeFamily = family === "anthropic" ? /(?:^|[-_.])(opus|sonnet)(?=$|[-_.])/.exec(modelId.toLowerCase())?.[1] : undefined;
-  return [quota.models?.[`${modelProvider}/${modelId}`], claudeFamily ? quota.models?.[`anthropic/${claudeFamily}`] : undefined, quota.providers[family]]
+  const key = quotaKeyForModel(provider, modelId);
+  const claudeFamily = key === "anthropic" ? /(?:^|[-_.])(opus|sonnet)(?=$|[-_.])/.exec(modelId.toLowerCase())?.[1] : undefined;
+  return [quota.models?.[`${modelProvider}/${modelId}`], claudeFamily ? quota.models?.[`anthropic/${claudeFamily}`] : undefined, quota.providers[key]]
     .filter((entry): entry is ProviderQuotaEntry => entry !== undefined);
 }
 export function quotaRemainingForModel(provider: string, modelId: string, quota: QuotaSnapshot): number | null {

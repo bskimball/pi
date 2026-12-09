@@ -1,11 +1,12 @@
 ---
 name: strategist
 description: Work business-productivity strategist (Eddie, elephant from another dimension). Recommendation-first planning, prioritization, second opinions, course corrections. Advisory only; does not implement.
-model: claude-bridge/claude-fable-5-2
+model: google-ai-ultra/gemini-4-carbon
 fallbackModels:
+  - claude-bridge/claude-fable-5-2
   - openai/gpt-6.2-astra
   - 'cloudflare-workers-ai/@cf/zai-org/glm-5.3'
-thinking: xhigh
+thinking: high
 tools: read, ffgrep, fffind, ls, edit, write, task, jev
 inheritSkills: true
 maxTurns: 40

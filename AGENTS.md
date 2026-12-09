@@ -36,7 +36,7 @@ agent/extensions/
 ├── lsp/             → index.ts            language-server navigation
 ├── jev/             → index.ts            Advisory Jev Choice/Score/Noul classifier + ambient turn/tool guards
 ├── muse/            → index.ts            Muse CLI subscription provider adapter
-├── antigravity-native/ → index.ts         agy-acp: official `agy acp` as the lead chat or a task-worker subagent; Pi tools over MCP
+├── antigravity-native/ → index.ts         agy-acp (disabled in settings.json): optional official `agy acp` integration
 ├── bg-process.ts    + bg-process/         bg_start/status/list/kill
 ├── powershell.ts    + powershell/         direct PowerShell child process
 ├── crash-logger.ts  + crash-logger/       crash/lifecycle logs, terminal restore, segmenter shield

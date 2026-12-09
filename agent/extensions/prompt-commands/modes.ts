@@ -6,7 +6,7 @@ import { MODES, clearParentCuaState, hasCliFlag, isComputerUseTool, isMode, isSu
 import { pickFusionModel } from "./model-picker.ts";
 import { registerPresentationSwitch } from "./presentation-switch.ts";
 import { AA_STALE_MS, readAaCatalog, syncAaCatalog } from "./hydra/aa-sync.ts";
-import { inferModelFamily, QUOTA_STALE_MS, quotaMultiplierForModel, quotaRemainingForModel, readOpenCircuits, readQuotaSnapshot, recordQuotaHeaders, syncQuotaSnapshot } from "./hydra/quota-sync.ts";
+import { QUOTA_STALE_MS, quotaKeyForModel, quotaMultiplierForModel, quotaRemainingForModel, readOpenCircuits, readQuotaSnapshot, recordQuotaHeaders, syncQuotaSnapshot } from "./hydra/quota-sync.ts";
 import { hydraRoutable, HYDRA_SCOPE_PROVIDERS, HYDRA_TIERS, isHydraTier, isReliableHydraSignal, rankModelsForHydra, selectThinkingForModel, subagentHydraProfile, type ActiveHydraTier, type HydraScope, type HydraTier, type HydraTurnSignalInput } from "./hydra/scorer.ts";
 import { readUsageCounts, recordHydraUsage } from "./hydra/usage.ts";
 
@@ -243,27 +243,26 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
     if (Date.now() - anchorTs > CACHE_TTL_MS) return false;
     return true;
   }
-  // Families whose subscription window the lead exhausted. claude-bridge bypasses
-  // CPA and the task circuit breaker only sees workers, so this is the lead's
-  // own record until the provider's reset time.
-  const familyCooldowns = new Map<string, number>();
+  // The worker circuit breaker cannot see lead errors. Track lead cooldowns
+  // by subscription allowance until the provider's reset time.
+  const quotaCooldowns = new Map<string, number>();
   let quotaRefreshForced = false;
 
   // A manual /model pick holds for the user's next run instead of being re-routed.
 
-  const familyCooling = (provider: string, modelId: string): boolean => {
-    const family = inferModelFamily(provider, modelId);
-    const until = familyCooldowns.get(family);
+  const quotaCooling = (provider: string, modelId: string): boolean => {
+    const key = quotaKeyForModel(provider, modelId);
+    const until = quotaCooldowns.get(key);
     if (until === undefined) return false;
     if (until > Date.now()) return true;
-    familyCooldowns.delete(family);
+    quotaCooldowns.delete(key);
     return false;
   };
   const openCircuitsFor = (keys: Iterable<string>): Set<string> => {
     const open = readOpenCircuits();
     for (const key of keys) {
       const slash = key.indexOf("/");
-      if (slash > 0 && familyCooling(key.slice(0, slash), key.slice(slash + 1))) open.add(key);
+      if (slash > 0 && quotaCooling(key.slice(0, slash), key.slice(slash + 1))) open.add(key);
     }
     return open;
   };
@@ -1136,11 +1135,11 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
     if (message.stopReason === "error" && (SUBSCRIPTION_LIMIT_PATTERN.test(message.errorMessage ?? "") || RATE_LIMIT_PATTERN.test(message.errorMessage ?? ""))) {
       const now = Date.now();
       const until = parseLimitResetAt(message.errorMessage ?? "", now) ?? now + DEFAULT_FAMILY_COOLDOWN_MS;
-      familyCooldowns.set(inferModelFamily(message.provider, message.model), until);
+      quotaCooldowns.set(quotaKeyForModel(message.provider, message.model), until);
       quotaRefreshForced = true;
       if (activeHydra()) lifecycle.failedLead = `${message.provider}/${message.model}`;
     } else if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-      familyCooldowns.delete(inferModelFamily(message.provider, message.model));
+      quotaCooldowns.delete(quotaKeyForModel(message.provider, message.model));
     }
   });
   pi.on("agent_end", async (_event, ctx) => {

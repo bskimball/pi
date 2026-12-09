@@ -995,21 +995,21 @@ test("Hydra retains missing live speed measurements and qualifies Grok for resea
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("Hydra only ranks ACP on the subagent opt-in", () => {
-  const id = "gemini-4-argon";
-  const models: any[] = ["antigravity", "agy-acp", "google"].map(provider => ({ provider, id, reasoning: true }));
+test("Hydra ranks native Google in lead and worker routing, and ACP only on subagent opt-in", () => {
+  const id = "gemini-4-neon";
+  const models: any[] = ["antigravity", "agy-acp", "google", "google-ai-ultra"].map(provider => ({ provider, id, reasoning: true }));
   const options = {
     models, catalog: SEED_AA_MODELS, openCircuits: new Set<string>(), tier: "max" as const,
     quota: { schema: 1 as const, source: "none" as const, updatedAt: 0, providers: {} },
   };
   assert.equal(hydraRoutable("agy-acp"), false);
   assert.equal(hydraRoutable("agy-acp", { allowAcp: true }), true);
-  const leadKeys = [`antigravity/${id}`];
-  assert.deepEqual(rankModelsForHydra(options).map(r => r.key), leadKeys);
-  assert.deepEqual(rankModelsForHydra({ ...options, allowAcp: false }).map(r => r.key), leadKeys);
+  const leadKeys = [`antigravity/${id}`, `google-ai-ultra/${id}`];
+  assert.deepEqual(rankModelsForHydra(options).map(r => r.key).sort(), leadKeys);
+  assert.deepEqual(rankModelsForHydra({ ...options, allowAcp: false }).map(r => r.key).sort(), leadKeys);
   const subagents = rankModelsForHydra({ ...options, allowAcp: true });
   assert.deepEqual(subagents.map(r => r.key).sort(), [`agy-acp/${id}`, ...leadKeys]);
-  assert.equal(subagents[0]!.finalScore, subagents[1]!.finalScore, "ACP receives the same provider bonus as Antigravity");
+  assert.equal(new Set(subagents.map(r => r.finalScore)).size, 1, "all direct Gemini routes receive the same provider bonus");
 });
 
 test("Hydra ranks distinct frontier measurements above the baseline ceilings", () => {
@@ -1584,6 +1584,22 @@ test("Hydra stats scorer ranks AA models, respects quota/circuit health, and swi
     const oracleAfterRecovery: any = { agent: "oracle", ctx };
     pi.events.emit("pi:hydra:subagent-route", oracleAfterRecovery);
     assert.equal(oracleAfterRecovery.models?.[0], "claude-bridge/claude-opus-5-5", "recovered family is eligible again");
+
+    const ultra = { provider: "google-ai-ultra", id: "gemini-4-neon", reasoning: true };
+    const ultraKey = `${ultra.provider}/${ultra.id}`;
+    const apiKeyModel = { provider: "google", model: "gemini-4-carbon" };
+    const ultraRoute = () => {
+      const request: any = { agent: "oracle", ctx: { ...ctx, modelRegistry: { getAvailable: () => [ultra] } }, fallbackModels: [ultraKey] };
+      pi.events.emit("pi:hydra:subagent-route", request);
+      return [request.models, request.fallbackModels];
+    };
+    await leadMessageEnd({ message: { ...limitError, ...apiKeyModel, errorMessage: "429: too many requests" } }, ctx);
+    assert.deepEqual(ultraRoute(), [[ultraKey], [ultraKey]], "API-key limits do not block Ultra candidates or fallbacks");
+    await leadMessageEnd({ message: { ...limitError, provider: ultra.provider, model: "gemini-4-hydrogen", errorMessage: "429 Monthly Google AI Ultra allowance reached" } }, ctx);
+    await leadMessageEnd({ message: { ...familyRecovered, ...apiKeyModel } }, ctx);
+    assert.deepEqual(ultraRoute(), [[], []], "a sibling Ultra model hitting the shared allowance still blocks Ultra after API-key recovery");
+    await leadMessageEnd({ message: { ...familyRecovered, provider: ultra.provider, model: ultra.id } }, ctx);
+    assert.deepEqual(ultraRoute(), [[ultraKey], [ultraKey]], "Ultra recovery clears its own cooldown");
 
     // A manual /model pick holds for the user's next run, then Hydra routes again.
     ctx.model = solModel;

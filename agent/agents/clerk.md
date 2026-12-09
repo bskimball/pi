@@ -1,9 +1,9 @@
 ---
 name: clerk
 description: Work fast local recon and monotonous execution (Gomez, lightning gopher from another galaxy). Broad scans, bulk reads, small reversible scoped edits inside brief-owned paths.
-model: openai/gpt-6-luna
+model: google-ai-ultra/gemini-4-hydrogen
 fallbackModels:
-  - agy-acp/gemini-4-hydrogen
+  - openai/gpt-6-luna
   - claude-bridge/claude-haiku-5-5
   - xai/grok-composer-2.5-fast
   - 'cloudflare-workers-ai/@cf/google/gemma-4-26b-a4b-it'

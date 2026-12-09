@@ -1,9 +1,9 @@
 ---
 name: librarian
 description: Remote source-code researcher for external libraries, framework internals, reference implementations, and cross-repository investigation.
-model: xai/grok-4.7
+model: google-ai-ultra/gemini-4-hydrogen
 fallbackModels:
-  - agy-acp/gemini-4-hydrogen
+  - xai/grok-4.7
   - claude-bridge/claude-sonnet-5
   - 'cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-pro-0813'
   - openai/gpt-6.1-terra

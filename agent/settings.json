@@ -1,6 +1,6 @@
 {
-  "defaultModel": "grok-4.7",
-  "defaultProvider": "xai",
+  "defaultModel": "gemini-4-neon",
+  "defaultProvider": "google-ai-ultra",
   "defaultThinkingLevel": "medium",
   "lastChangelogVersion": "1.8.0",
   "packages": [
@@ -9,6 +9,7 @@
     "npm:pi-claude-bridge",
     "npm:@amaster.ai/pi-computer-use"
   ],
+  "extensions": ["-extensions/antigravity-native/index.ts"],
   "skills": [],
   "pi-computer-use": {
     "mode": "bundled",

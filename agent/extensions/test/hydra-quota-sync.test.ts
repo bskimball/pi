@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { quotaRemainingForModel, readQuotaSnapshot, syncQuotaSnapshot } from "../prompt-commands/hydra/quota-sync.ts";
+import { quotaMultiplierForModel, quotaRemainingForModel, readQuotaSnapshot, syncQuotaSnapshot } from "../prompt-commands/hydra/quota-sync.ts";
 
 const openaiUrl = "https://chatgpt.com/backend-api/wham/usage";
 const anthropicUrl = "https://api.anthropic.com/api/oauth/usage";
@@ -16,7 +16,6 @@ function fixture(t: TestContext) {
   return {
     home, agentDir, path: join(agentDir, "harness", "quota-snapshot.json"), timeoutMs: 123,
     fetchImpl: async (): Promise<Response> => { throw new Error("No network in quota tests"); },
-    agyUsage: async () => ({}),
     museUsage: async () => ({}),
   };
 }
@@ -26,26 +25,25 @@ function writeJson(path: string, payload: unknown) {
   writeFileSync(path, JSON.stringify(payload));
 }
 
-function agyReport(...buckets: unknown[][]) {
-  return { status: "SUCCESS", command: { name: "usage", data: { groups: buckets.map(group => ({ buckets: group })) } } };
-}
-
-test("Antigravity takes the tightest valid Gemini bucket across groups, or falls back when those IDs are absent", async t => {
+test("native Google AI Ultra does not inherit Antigravity quota or probe with Google credentials", async t => {
   const options = fixture(t);
-  const preferred = await syncQuotaSnapshot({ ...options, agyUsage: async timeout => {
-    assert.equal(timeout, options.timeoutMs);
-    return agyReport(
-      [{ id: "other", remaining_fraction: 0 }, { id: "gemini-weekly", remaining_fraction: 0.75 }],
-      [null, { id: "gemini-5h", remaining_fraction: "0.1" }, { id: "gemini-5h", remaining_fraction: 0.25 }],
-    );
+  const now = Date.now();
+  writeJson(options.path, {
+    schema: 1, source: "live", updatedAt: now,
+    providers: { google: { provider: "google", remainingPercent: 0, inCooldown: true, disabled: false } },
+  });
+  writeJson(join(options.agentDir, "auth.json"), { "google-ai-ultra": { type: "oauth", access: "test-ultra", expires: now + 60_000 } });
+  let requests = 0;
+  const { snapshot, note } = await syncQuotaSnapshot({ ...options, fetchImpl: async () => {
+    requests++;
+    return new Response(null, { status: 503 });
   } });
-  assert.equal(preferred.snapshot.providers.google.remainingPercent, 25);
-  assert.match(preferred.note, /native quota sync \(anthropic, google, meta, openai, xai\)/);
-
-  const fallback = await syncQuotaSnapshot({ ...options, agyUsage: async () => agyReport([
-    { id: "first", remaining_fraction: 0.5 }, { id: "second", remaining_fraction: 0 }, { id: "invalid", remaining_fraction: -0.1 },
-  ]) });
-  assert.equal(fallback.snapshot.providers.google.remainingPercent, 0);
+  assert.equal(requests, 0);
+  assert.equal(snapshot.providers.google.remainingObservedAt, now);
+  assert.equal(quotaRemainingForModel("agy-acp", "gemini-4-neon", snapshot), 0);
+  assert.equal(quotaRemainingForModel("google-ai-ultra", "gemini-4-neon", snapshot), null);
+  assert.deepEqual(quotaMultiplierForModel("google-ai-ultra", "gemini-4-neon", "high", new Set(), snapshot), { multiplier: 1 });
+  assert.match(note, /native quota sync \(anthropic, meta, openai, xai\)/);
 });
 
 test("Grok combines credits and monthly billing and treats a present empty protobuf amount as zero", async t => {
@@ -163,12 +161,10 @@ test("a failed probe retains persisted provider/model observations and their ori
     museUsage: async () => ({ allowance: { asOfMs: old, weekly: { usedPercent: 30 } } }),
   });
   const next = await syncQuotaSnapshot({ ...options,
-    agyUsage: async () => agyReport([{ id: "gemini-weekly", remaining_fraction: 0.5 }]),
     fetchImpl: async () => new Response(null, { status: 503 }),
   });
   assert.match(next.note, /unavailable: anthropic, meta, openai, xai \(last-known observations retained\)/);
   const { providers, models } = readQuotaSnapshot(options.path);
-  assert.equal(providers.google.remainingPercent, 50);
   assert.deepEqual(providers.openai, initial.snapshot.providers.openai);
   assert.deepEqual(models?.["openai/gpt-array"], initial.snapshot.models?.["openai/gpt-array"]);
   assert.equal(providers.meta.remainingPercent, 70);

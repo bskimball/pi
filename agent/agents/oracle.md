@@ -1,13 +1,13 @@
 ---
 name: oracle
 description: Deep independent code reviewer and debugger for difficult bugs, conflicting evidence, high-stakes decisions, and substantial completed work.
-model: openai/gpt-6.2-astra
+model: google-ai-ultra/gemini-4-carbon
 fallbackModels:
+  - openai/gpt-6.2-astra
   - claude-bridge/claude-opus-5-5
-  - agy-acp/gemini-4-carbon
   - xai/grok-4.7
   - 'cloudflare-workers-ai/@cf/zai-org/glm-5.3'
-thinking: xhigh
+thinking: high
 tools: read, ffgrep, fffind, ls, bash, edit, write, task, lsp, web_search, fetch_content, get_search_content, jev, codemode, tool_search, mcp__context7__resolve_library_id, mcp__context7__query_docs
 inheritSkills: true
 maxTurns: 60

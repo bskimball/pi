@@ -230,7 +230,7 @@ export function hydraRoutable(provider: string, { allowAcp = false }: { allowAcp
  */
 function providerQualityBonus(provider: string): number {
   const p = provider.toLowerCase();
-  if (p === "claude-bridge" || p === "openai" || p === "antigravity" || p === "agy-acp" || p === "xai" || p === "muse-code") {
+  if (p === "claude-bridge" || p === "openai" || p === "antigravity" || p === "agy-acp" || p === "google-ai-ultra" || p === "xai" || p === "muse-code") {
     return 0.015;
   }
   if (p === "local-proxy") return 0.01;

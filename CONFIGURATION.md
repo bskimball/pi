@@ -340,7 +340,7 @@ Published `pi-antigravity@0.12.0` still declares the dependency; drop the
 wrapper once that package stops doing so.
 
 This repo's tracked `agent/settings.json` sets: `defaultModel`
-(`grok-4.7`), `defaultProvider` (`xai`),
+(`gemini-4-neon`), `defaultProvider` (`google-ai-ultra`),
 `defaultThinkingLevel`, `lastChangelogVersion`, `packages`
 (`npm:@ff-labs/pi-fff` for FFF fuzzy finding, `npm:pi-intercom` for the
 `intercom` tool), `steeringMode`,
@@ -350,14 +350,16 @@ registration; see the mcp.json section above.
 `enabledModels` is intentionally omitted so `/model` and Ctrl+P see every configured
 provider without a scope allowlist. Compaction is not overridden in this file; Pi-native defaults apply (`reserveTokens` 16384 for summary headroom, `keepRecentTokens` 20000 for the retained recent tail).
 
-All GPT agent and mode routes use the `openai` provider (for example
-`openai/gpt-6-sol`, `openai/gpt-6-luna`, and `openai/gpt-6-astra`).
-`openai-codex` is legacy: referenced by no active config, and its stored
-credential has been removed (logged out). The context-window
-overrides formerly under its `models.json` block now live under
-`providers.openai.modelOverrides`. Non-GPT agent routes still use configured providers
-such as `claude-bridge/claude-opus-5-5`, `claude-bridge/claude-sonnet-5`, `antigravity/gemini-4-hydrogen`, xAI,
-OpenCode, and Cloudflare Workers AI fallbacks.
+Use `/login google-ai-ultra` for the native Google subscription. The lead and
+named specialist defaults use `google-ai-ultra`; specialists retain their
+non-Google fallbacks. Persistent sidekicks use their selected mode pairing.
+`extensions` excludes `extensions/antigravity-native/index.ts` without deleting
+it or the old sessions. The native provider does not use Antigravity credentials
+or quota. Under [Google's plan and data terms](https://ai.dev/connect), Google
+may log and review prompts, code context, tool calls, and responses. Do not
+send confidential or regulated enterprise code through personal Ultra. For
+such Work tasks, use an approved provider for both lead and delegated workers;
+changing `/model` only changes the lead.
 
 ---
 
