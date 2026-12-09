@@ -1,7 +1,8 @@
 // Native subscription quota observations and persisted worker circuit health.
 // Failed probes retain their original observation age; unknown quota is not exhaustion.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { constants, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -55,8 +56,11 @@ export function saveQuotaSnapshot(snapshot: QuotaSnapshot, path = defaultQuotaSn
 function observation(provider: string, remainingPercent: number, at = Date.now()): ProviderQuotaEntry {
   return { provider, remainingPercent: Math.max(0, Math.min(100, remainingPercent)), remainingObservedAt: at, inCooldown: false, disabled: false, successCount: 0, failureCount: 0 };
 }
+function isUsagePercent(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
 function remainingFromUsed(values: unknown[]): number {
-  const used = values.filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  const used = values.filter(isUsagePercent);
   if (!used.length) throw new Error("No usage windows");
   return Math.max(0, 100 - Math.max(...used));
 }
@@ -73,6 +77,69 @@ async function museUsage(timeout: number): Promise<unknown> {
   return JSON.parse(stdout);
 }
 
+async function agyUsage(home: string, timeout: number): Promise<unknown> {
+  let binary = process.env.PI_AGY_BIN?.trim();
+  if (!binary) {
+    const windows = process.platform === "win32";
+    // Quoted Windows PATH entries can contain semicolons.
+    const dirs = windows
+      ? [process.env.Path, process.env.PATH].flatMap(path => path?.match(/(?:[^;"]|"[^"]*")+/gu) ?? [])
+        .map(dir => dir.replace(/^"(.*)"$/u, "$1"))
+      : (process.env.PATH ?? "").split(delimiter);
+    if (windows && process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, "agy", "bin"));
+    if (!windows) dirs.push(join(home, ".local", "bin"));
+    for (const dir of new Set(dirs)) {
+      if (!isAbsolute(dir)) continue;
+      const candidate = join(dir, windows ? "agy.exe" : "agy");
+      try {
+        if (!(await stat(candidate)).isFile()) continue;
+        await access(candidate, constants.X_OK);
+        binary = candidate;
+        break;
+      } catch { /* Try the next installation directory. */ }
+    }
+  }
+  if (!binary) throw new Error("Antigravity CLI unavailable");
+  const { stdout } = await promisify(execFile)(binary, ["usage", "--json"], {
+    cwd: home, shell: false, windowsHide: true, timeout, maxBuffer: 64 * 1024,
+  });
+  return JSON.parse(stdout);
+}
+
+function agyRemaining(usage: any): number {
+  const groups = usage?.command?.data?.groups;
+  if (usage?.status !== "SUCCESS" || !Array.isArray(groups)) throw new Error("No Antigravity usage groups");
+  let hasGeminiBucket = false;
+  let gemini = Infinity;
+  let anyBucket = Infinity;
+  for (const group of groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      const isGemini = bucket?.id === "gemini-weekly" || bucket?.id === "gemini-5h";
+      hasGeminiBucket ||= isGemini;
+      const fraction = bucket?.remaining_fraction;
+      if (!isUsagePercent(fraction) || fraction > 1) continue;
+      if (isGemini) gemini = Math.min(gemini, fraction);
+      anyBucket = Math.min(anyBucket, fraction);
+    }
+  }
+  const remaining = hasGeminiBucket ? gemini : anyBucket;
+  if (!Number.isFinite(remaining)) throw new Error("No Antigravity usage buckets");
+  return remaining * 100;
+}
+
+function grokNumber(value: unknown): number | undefined {
+  const number = typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : value;
+  return typeof number === "number" && Number.isFinite(number) ? number : undefined;
+}
+function grokAmount(value: unknown): number | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    // A present empty protobuf Cent is zero; an absent amount is unknown.
+    return "val" in value ? grokNumber(value.val) : Object.keys(value).length === 0 ? 0 : undefined;
+  }
+  return grokNumber(value);
+}
+
 export async function syncQuotaSnapshot(options: {
   path?: string;
   home?: string;
@@ -80,6 +147,7 @@ export async function syncQuotaSnapshot(options: {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   museUsage?: (timeout: number) => Promise<unknown>;
+  agyUsage?: (timeout: number) => Promise<unknown>;
 } = {}): Promise<{ snapshot: QuotaSnapshot; note: string }> {
   const path = options.path ?? defaultQuotaSnapshotPath();
   const home = options.home ?? homedir();
@@ -90,12 +158,12 @@ export async function syncQuotaSnapshot(options: {
   const providers: Record<string, ProviderQuotaEntry> = {};
   const models: Record<string, ProviderQuotaEntry> = {};
   const unavailable: string[] = [];
-  async function json(url: string, token: string | undefined, body?: unknown, headers?: Record<string, string>) {
-    if (!token) throw new Error("No credential");
+  let openAiObservedAt: number | undefined;
+  async function json(url: string, token: string | undefined, headers?: Record<string, string>) {
+    if (typeof token !== "string" || !token.trim()) throw new Error("No credential");
     const res = await fetchFn(url, {
-      signal: AbortSignal.timeout(timeout), method: body ? "POST" : "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
-      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(timeout), method: "GET", redirect: "error",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...headers },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
@@ -105,31 +173,75 @@ export async function syncQuotaSnapshot(options: {
       try {
         const cc = readJson(join(home, ".claude", ".credentials.json"))?.claudeAiOauth;
         const token = cc?.expiresAt > Date.now() ? cc.accessToken : auth.anthropic?.access;
-        const usage = await json("https://api.anthropic.com/api/oauth/usage", token, undefined, { "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1.0" });
-        providers.anthropic = observation("anthropic", remainingFromUsed([usage.five_hour?.utilization, usage.seven_day?.utilization]));
+        const usage = await json("https://api.anthropic.com/api/oauth/usage", token, { "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1.0" });
+        const remaining = remainingFromUsed([usage.five_hour?.utilization, usage.seven_day?.utilization]);
+        const at = Date.now();
+        providers.anthropic = observation("anthropic", remaining, at);
+        for (const family of ["opus", "sonnet"]) {
+          const used = usage[`seven_day_${family}`]?.utilization;
+          if (isUsagePercent(used) && 100 - used < remaining) {
+            models[`anthropic/${family}`] = observation("anthropic", 100 - used, at);
+          }
+        }
       } catch { unavailable.push("anthropic"); }
     })(),
     (async () => {
       try {
         const codex = readJson(join(home, ".codex", "auth.json"))?.tokens;
-        const usage = await json("https://chatgpt.com/backend-api/wham/usage", codex?.access_token, undefined,
+        const usage = await json("https://chatgpt.com/backend-api/wham/usage", codex?.access_token,
           codex?.account_id ? { "chatgpt-account-id": codex.account_id } : undefined);
-        providers.openai = observation("openai", usage.rate_limit?.limit_reached === true ? 0 : remainingFromUsed([
-          usage.rate_limit?.primary_window?.used_percent, usage.rate_limit?.secondary_window?.used_percent,
-        ]));
-        for (const [id, value] of Object.entries(usage.model_usage ?? {}) as Array<[string, any]>) {
-          if (value.available === false) models[`openai/${id}`] = observation("openai", 0);
+        const at = Date.now();
+        const used = [usage.rate_limit?.primary_window?.used_percent, usage.rate_limit?.secondary_window?.used_percent];
+        if (usage.rate_limit?.limit_reached === true || used.some(isUsagePercent)) {
+          providers.openai = observation("openai", usage.rate_limit?.limit_reached === true ? 0 : remainingFromUsed(used), at);
         }
+        let hasGate = false;
+        const modelUsage = usage.model_usage;
+        for (const [key, entry] of Object.entries(modelUsage ?? {}) as Array<[string, any]>) {
+          const id = entry?.model_id ?? (Array.isArray(modelUsage) ? undefined : key);
+          if (typeof id !== "string" || !id.trim() || typeof entry?.available !== "boolean") continue;
+          hasGate = true;
+          if (!entry.available) models[`openai/${id}`] = observation("openai", 0, at);
+        }
+        if (!providers.openai && !hasGate) throw new Error("No OpenAI usage windows or model gates");
+        openAiObservedAt = at;
       } catch { unavailable.push("openai"); }
     })(),
-    // No Google probe: the Antigravity Terms forbid using Antigravity OAuth tokens outside
-    // the official agy runtime, so Antigravity quota is not read here.
+    (async () => {
+      try {
+        // Read usage only through the official CLI, never with Antigravity OAuth tokens directly.
+        const usage = await (options.agyUsage ? options.agyUsage(timeout) : agyUsage(home, timeout));
+        providers.google = observation("google", agyRemaining(usage));
+      } catch { unavailable.push("google"); }
+    })(),
+    (async () => {
+      try {
+        const oauth = auth.xai;
+        if (oauth?.type !== "oauth" || typeof oauth.expires !== "number" || !Number.isFinite(oauth.expires) || oauth.expires <= Date.now()) {
+          throw new Error("No valid Grok OAuth credential");
+        }
+        const url = "https://cli-chat-proxy.grok.com/v1/billing";
+        const headers = { "x-xai-token-auth": "xai-grok-cli" };
+        const [credits, billing] = await Promise.allSettled([
+          json(`${url}?format=credits`, oauth.access, headers), json(url, oauth.access, headers),
+        ]);
+        const creditUsed = grokNumber(credits.status === "fulfilled" ? credits.value?.config?.creditUsagePercent : undefined);
+        const config = billing.status === "fulfilled" ? billing.value?.config : undefined;
+        const spent = grokAmount(config?.used);
+        const limit = grokAmount(config?.monthlyLimit);
+        providers.xai = observation("xai", remainingFromUsed([
+          creditUsed !== undefined && creditUsed <= 100 ? creditUsed : undefined,
+          spent !== undefined && spent >= 0 && limit !== undefined && limit > 0 ? Math.min(spent, limit) / limit * 100 : undefined,
+        ]));
+      } catch { unavailable.push("xai"); }
+    })(),
     (async () => {
       try {
         const usage: any = await (options.museUsage ?? museUsage)(timeout);
         const allowance = usage.allowance;
-        const at = allowance?.asOfMs;
-        if (typeof at !== "number" || !Number.isFinite(at) || at <= 0 || at > Date.now()) throw new Error("No observation time");
+        const now = Date.now();
+        const at = allowance?.asOfMs ?? now;
+        if (typeof at !== "number" || !Number.isFinite(at) || at <= 0 || at > now) throw new Error("No observation time");
         providers.meta = observation("meta", remainingFromUsed([allowance.window?.usedPercent, allowance.weekly?.usedPercent]), at);
       } catch { unavailable.push("meta"); }
     })(),
@@ -144,9 +256,14 @@ export async function syncQuotaSnapshot(options: {
     }
     return result;
   };
-  // Clear successful OpenAI model gates when the provider no longer reports them.
+  // Clear model gates no longer reported by a successful probe, without deleting newer readings.
   const previousModels = { ...previous.models };
-  if (providers.openai) for (const key of Object.keys(previousModels)) if (key.startsWith("openai/")) delete previousModels[key];
+  for (const [key, entry] of Object.entries(previousModels)) {
+    const at = key.startsWith("openai/") ? openAiObservedAt
+      : key === "anthropic/opus" || key === "anthropic/sonnet" ? providers.anthropic?.remainingObservedAt
+        : undefined;
+    if (at !== undefined && !models[key] && (entry.remainingObservedAt ?? previous.updatedAt) <= at) delete previousModels[key];
+  }
   const snapshot: QuotaSnapshot = {
     schema: 1, updatedAt: Date.now(), source: "live",
     providers: merge(previous.providers, providers), models: merge(previousModels, models),
@@ -154,7 +271,7 @@ export async function syncQuotaSnapshot(options: {
   // Legacy observations keep their original age even as the snapshot itself advances.
   for (const entry of [...Object.values(snapshot.providers), ...Object.values(snapshot.models ?? {})]) entry.remainingObservedAt ??= previous.updatedAt;
   saveQuotaSnapshot(snapshot, path);
-  return { snapshot, note: `native quota sync${unavailable.length ? `; unavailable: ${unavailable.sort().join(", ")} (last-known observations retained)` : ""}; xai and google use response health (remaining quota unknown)` };
+  return { snapshot, note: `native quota sync (anthropic, google, meta, openai, xai)${unavailable.length ? `; unavailable: ${unavailable.sort().join(", ")} (last-known observations retained)` : ""}` };
 }
 
 /** Capture only recognized subscription-window headers, not generic request-rate limits. */
@@ -190,7 +307,9 @@ export function inferModelFamily(provider: string, modelId: string): string {
 }
 function quotaEntries(provider: string, modelId: string, quota: QuotaSnapshot): ProviderQuotaEntry[] {
   const modelProvider = provider === "openai-codex" ? "openai" : provider === "agy-acp" ? "antigravity" : provider;
-  return [quota.models?.[`${modelProvider}/${modelId}`], quota.providers[inferModelFamily(provider, modelId)]]
+  const family = inferModelFamily(provider, modelId);
+  const claudeFamily = family === "anthropic" ? /(?:^|[-_.])(opus|sonnet)(?=$|[-_.])/.exec(modelId.toLowerCase())?.[1] : undefined;
+  return [quota.models?.[`${modelProvider}/${modelId}`], claudeFamily ? quota.models?.[`anthropic/${claudeFamily}`] : undefined, quota.providers[family]]
     .filter((entry): entry is ProviderQuotaEntry => entry !== undefined);
 }
 export function quotaRemainingForModel(provider: string, modelId: string, quota: QuotaSnapshot): number | null {

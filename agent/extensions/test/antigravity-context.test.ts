@@ -40,8 +40,8 @@ test("compactTool keeps the schema contract while fitting agy's eager size", () 
 test("planTools exports the active Pi tool policy without agy-native duplicates and keeps the rest reachable", () => {
   const big = (name: string) => fakeTool(name, `${name}. ` + "Long guidance. ".repeat(200), { type: "object", properties: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`p${i}`, { type: "string", description: "x".repeat(200) }])) });
   const fillers = Array.from({ length: 120 }, (_, i) => big(`filler_${i}`));
-  const tools = [fakeTool("read"), fakeTool("edit"), fakeTool("bash"), fakeTool("tool_search"), fakeTool("antigravity_acp_turn"),
-    big("task_start"), fakeTool("task_wait"), fakeTool("codemode"), fakeTool("memory_write"), fakeTool("computer_use_click"), fakeTool("inactive_direct"), ...fillers];
+  const tools = [fakeTool("read"), fakeTool("edit"), fakeTool("bash"), fakeTool("powershell"), fakeTool("tool_search"), fakeTool("antigravity_acp_turn"),
+    big("task_start"), fakeTool("task_wait"), fakeTool("codemode"), fakeTool("memory_write"), big("desktop_ui_set"), fakeTool("computer_use_click"), fakeTool("inactive_direct"), ...fillers];
   const meta = [
     ...tools.map(tool => exposure(tool.name, "direct")),
     exposure("computer_use_click", "deferred"),
@@ -50,14 +50,14 @@ test("planTools exports the active Pi tool policy without agy-native duplicates 
   const active = tools.map(tool => tool.name).filter(name => name !== "inactive_direct");
   const plan = planTools(toolCtx(tools), meta, active);
   const names = plan.tools.map(tool => tool.name);
-  for (const hidden of ["read", "edit", "tool_search", "antigravity_acp_turn", "computer_use_click", "inactive_direct"]) assert.ok(!names.includes(hidden), hidden);
-  for (const kept of ["bash", "task_start", "task_wait", "codemode", "memory_write", "pi_await_result"]) assert.ok(names.includes(kept), kept);
+  for (const hidden of ["read", "edit", "bash", "powershell", "tool_search", "antigravity_acp_turn", "computer_use_click", "inactive_direct"]) assert.ok(!names.includes(hidden), hidden);
+  for (const kept of ["task_start", "task_wait", "codemode", "memory_write", "desktop_ui_set", "pi_await_result"]) assert.ok(names.includes(kept), kept);
   const total = plan.tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })), 0);
   assert.ok(total <= 40_000, `exported schemas stay within the eager budget (${total} bytes)`);
   assert.ok(plan.tools.every(tool => Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })) <= 900));
   assert.ok(plan.viaCodemode.includes("computer_use_click"), "deferred tools stay reachable through codemode");
   assert.ok(plan.viaCodemode.some(name => name.startsWith("filler_")), "budget overflow falls back to codemode");
-  assert.ok(!plan.viaCodemode.includes("read"), "agy-native duplicates are not advertised");
+  for (const duplicate of ["read", "bash", "powershell"]) assert.ok(!plan.viaCodemode.includes(duplicate), `${duplicate} is not advertised via codemode`);
   assert.deepEqual(plan.guidelines, ["Store durable facts only."]);
   assert.ok(plan.full.some(tool => tool.name === "task_start" && tool.description.includes("Long guidance")));
 
@@ -65,6 +65,35 @@ test("planTools exports the active Pi tool policy without agy-native duplicates 
   assert.deepEqual(withoutCodemode.viaCodemode, []);
   assert.ok(fillers.every(tool => withoutCodemode.tools.some(item => item.name === tool.name)), "without codemode no callable tool is dropped");
   assert.deepEqual(planTools(toolCtx([]), [], []).tools, [], "no tools means no MCP server");
+});
+
+test("planTools compacts largest non-priority schemas to meet the budget without codemode", () => {
+  const parameters = { type: "object", required: ["mode"], properties: { mode: { type: "string", enum: ["on", "off"], description: "Choose a mode. ".repeat(18) } } };
+  const description = "Change a setting. ".repeat(12);
+  const priority = fakeTool("desktop_ui_set", description.repeat(2), parameters);
+  const largest = fakeTool("largest", description.repeat(2), parameters);
+  const tools = [priority, ...Array.from({ length: 75 }, (_, i) => fakeTool(`setting_${i}`, description, parameters)), largest];
+  const names = tools.map(tool => tool.name);
+  const bytes = (tool: { name: string; description: string }, parameters: Record<string, unknown>) =>
+    Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters }));
+  const originalSizes = tools.map(tool => bytes(tool, tool.parameters));
+  assert.ok(originalSizes.every(size => size <= 900), "fixtures fit the first-pass per-tool limit");
+  assert.ok(originalSizes.reduce((sum, size) => sum + size, 0) > 40_000, "fixtures exceed the aggregate limit");
+
+  const plan = planTools(toolCtx(tools), [], names);
+  assert.deepEqual(plan.tools.map(tool => tool.name), [...names, "pi_await_result"], "all tools are exported in order");
+  assert.deepEqual(plan.viaCodemode, []);
+  const total = plan.tools.reduce((sum, tool) => sum + bytes(tool, tool.inputSchema), 0);
+  assert.ok(total <= 40_000, `exported schemas stay within the eager budget (${total} bytes)`);
+  const exportedPriority = plan.tools.find(tool => tool.name === priority.name)!;
+  assert.equal(exportedPriority.description, priority.description);
+  assert.deepEqual(exportedPriority.inputSchema, parameters);
+  const exportedLargest = plan.tools.find(tool => tool.name === largest.name)!;
+  assert.ok(exportedLargest.description.length <= 120, "the largest non-priority tool is compacted first");
+  assert.deepEqual(exportedLargest.inputSchema, { type: "object", required: ["mode"], properties: { mode: { type: "string", enum: ["on", "off"] } } });
+  const changed = tools.filter((tool, i) => bytes(plan.tools[i]!, plan.tools[i]!.inputSchema) < bytes(tool, tool.parameters));
+  assert.ok(changed.length > 0 && changed.length < tools.length - 1, "compaction stops once the budget is met");
+  assert.deepEqual(plan.full, changed.map(({ name, description }) => ({ name, description })), "second-pass tools retain their full descriptions");
 });
 
 test("worker notices reach the next Antigravity turn once, and survive a failed turn", () => {

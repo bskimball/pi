@@ -56,14 +56,14 @@ export const safeDisplay = (text: string) => text.replace(UNSAFE_DISPLAY, (char)
 // the core Pi tools must be small and the exported set must stay under budget.
 // ---------------------------------------------------------------------------
 
-/** Pi tools whose job agy's native file and search tools already do. */
-const NATIVE_DUPLICATES = new Set(["read", "write", "edit", "ls", "find", "grep"]);
+/** Pi tools whose job agy's native file, search, and terminal tools already do. */
+const NATIVE_DUPLICATES = new Set(["read", "write", "edit", "ls", "find", "grep", "bash", "powershell"]);
 /** Pi plumbing that has no meaning inside an Antigravity turn. */
 const NEVER_EXPORT = new Set(["antigravity_acp_turn", "tool_search"]);
 export const AWAIT_TOOL = "pi_await_result";
 const MAX_TOOL_BYTES = 900;
 const EAGER_BUDGET_BYTES = 40_000;
-const PRIORITY = /^(task|todo_|memory_|codemode$|ask_user$|shipping$|worktree$)/;
+const PRIORITY = /^(task|todo_|memory_|desktop_ui_|codemode$|ask_user$|shipping$|worktree$)/;
 
 export interface ToolMeta { name: string; exposure?: string; promptGuidelines?: readonly string[] }
 export interface ToolPlan {
@@ -134,14 +134,22 @@ export function planTools(ctx: ExtensionToolContext, meta: readonly ToolMeta[], 
     const small = compactTool(raw);
     return { raw, small, bytes: schemaBytes(small), changed: small !== raw };
   });
-  // Without codemode nothing else could reach a dropped tool, so only trim for budget when it exists.
+  // Without codemode a dropped tool is unreachable, so shorten it further instead.
   let total = compacted.reduce((sum, item) => sum + item.bytes, schemaBytes(AWAIT));
   const dropped = new Set<string>();
-  if (hasCodemode) {
-    for (const item of [...compacted].filter(item => !PRIORITY.test(item.raw.name)).sort((a, b) => b.bytes - a.bytes)) {
+  if (total > EAGER_BUDGET_BYTES) {
+    for (const item of compacted.filter(item => !PRIORITY.test(item.raw.name)).sort((a, b) => b.bytes - a.bytes)) {
       if (total <= EAGER_BUDGET_BYTES) break;
-      dropped.add(item.raw.name);
-      total -= item.bytes;
+      if (hasCodemode) {
+        dropped.add(item.raw.name);
+        total -= item.bytes;
+      } else {
+        const small = { ...item.small, description: shorten(item.small.description, 120), inputSchema: compactSchema(item.small.inputSchema, 0) as Record<string, unknown> };
+        const bytes = schemaBytes(small);
+        if (bytes >= item.bytes) continue;
+        total -= item.bytes - bytes;
+        Object.assign(item, { small, bytes, changed: true });
+      }
     }
   }
   const kept = compacted.filter(item => !dropped.has(item.raw.name));
@@ -429,7 +437,7 @@ export class AntigravitySession {
     try {
       outcome = await turn.ctx.executeTool(name, args, { signal });
     } catch (error) {
-      turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : "failed");
+      turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : "failed", undefined, error instanceof Error ? error.message : String(error));
       this.show(turn);
       throw error;
     } finally {
@@ -438,9 +446,10 @@ export class AntigravitySession {
       turn.touch();
     }
     const { result, isError } = outcome;
-    turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : isError ? "failed" : "completed");
-    this.show(turn);
     const content = bridgeContent(result.content);
+    const errorText = isError ? content.find(part => part.type === "text")?.text : undefined;
+    turn.activity.pi(seq, name, args, signal.aborted ? "interrupted" : isError ? "failed" : "completed", undefined, errorText);
+    this.show(turn);
     if (turn.calls.length < MAX_NESTED_RECORDS) {
       const text = content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
       const details = compactNestedDetails(name, (result as { details?: unknown }).details);

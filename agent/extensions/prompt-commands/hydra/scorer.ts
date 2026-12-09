@@ -146,11 +146,11 @@ const DEFAULT_SUBSCRIPTION_CAPACITY = 0.25;
 const CAPACITY_BONUS = 0.04;
 /** Under-used families are only promoted when within this fraction of the task's best score. */
 const BALANCE_QUALITY_GATE = 0.81;
-/** Minimum design task utility (Design Arena + coding + intelligence + affinity) required for UI/design work; excludes Sol. */
+/** Keep an absolute floor for design utility even when the available pool is weak. */
 const DESIGN_MIN_UTILITY = 0.80;
 const DESIGN_QUALITY_GATE = 0.80;
 /** Hard tasks (depth >= 3.45 or max tier) retain capability ordering inside a tighter quality band. */
-const FRONTIER_QUALITY_GATE = 0.95;
+const FRONTIER_QUALITY_GATE = 0.92;
 const QUOTA_HEADROOM_WEIGHT = 0.08;
 const SPEED_TILT_WEIGHT = 0.08;
 const COST_TILT_WEIGHT = 0.12;
@@ -218,8 +218,11 @@ export const EXCLUDED_HYDRA_PROVIDERS = new Set([
   "opencode",
 ]);
 
-// Direct ACP sessions stay in /model but are not inference backends for automatic routing.
-export const hydraRoutable = (provider: string) => provider.toLowerCase() !== "agy-acp" && !EXCLUDED_HYDRA_PROVIDERS.has(provider.toLowerCase());
+// ACP stays available in /model and for subagents, but not for automatic lead routing.
+export function hydraRoutable(provider: string, { allowAcp = false }: { allowAcp?: boolean } = {}): boolean {
+  const p = provider.toLowerCase();
+  return (allowAcp || p !== "agy-acp") && !EXCLUDED_HYDRA_PROVIDERS.has(p);
+}
 
 /**
  * Provider preference tie-breaker when identical underlying models are exposed
@@ -227,7 +230,7 @@ export const hydraRoutable = (provider: string) => provider.toLowerCase() !== "a
  */
 function providerQualityBonus(provider: string): number {
   const p = provider.toLowerCase();
-  if (p === "claude-bridge" || p === "openai" || p === "antigravity" || p === "xai" || p === "muse-code") {
+  if (p === "claude-bridge" || p === "openai" || p === "antigravity" || p === "agy-acp" || p === "xai" || p === "muse-code") {
     return 0.015;
   }
   if (p === "local-proxy") return 0.01;
@@ -332,8 +335,8 @@ const DOMAIN_PROFILES: Record<Exclude<HydraDomain, "fast_edit">, { workhorse: We
     frontier: { designArena: 0.55, code: 0.25, intel: 0.20 },
   },
   reasoning: {
-    workhorse: { intel: 0.40, code: 0.20, factual: 0.25, transparency: 0.15 },
-    frontier: { intel: 0.45, code: 0.20, factual: 0.25, transparency: 0.10 },
+    workhorse: { intel: 0.55, code: 0.27, factual: 0.08, transparency: 0.10 },
+    frontier: { intel: 0.62, code: 0.32, factual: 0.06 },
   },
   research: {
     workhorse: { factual: 0.30, intel: 0.20, informativeness: 0.15, work: 0.15, speed: 0.20 },
@@ -353,8 +356,14 @@ const FAST_PROFILE_MAX: Weights = { speed: 0.35, code: 0.35, intel: 0.30 };
 /** Score assumed for a measurement AA has not published for a model: slightly below neutral. */
 const UNMEASURED = 0.45;
 
-/** Catalog-wide min/max for AA Elo-style measurements that have no fixed scale. */
-export type AaMetricRanges = Partial<Record<"work" | "presentation" | "creativeBuild", { min: number; max: number }>>;
+/** Catalog-wide normalization ranges; anchored metrics only expand above their baseline. */
+export type AaMetricRanges = Partial<Record<"code" | "intel" | "designArena" | "work" | "presentation" | "creativeBuild", { min: number; max: number }>>;
+
+const BASELINE_METRIC_RANGES: AaMetricRanges = {
+  code: { min: 20, max: 65 },
+  intel: { min: 15, max: 60 },
+  designArena: { min: 1260, max: 1395 },
+};
 
 function creativeBuildElo(aa: AaModelMetrics): number | null {
   const values = [aa.aa3dElo, aa.code2videoElo].filter((v): v is number => typeof v === "number");
@@ -362,6 +371,9 @@ function creativeBuildElo(aa: AaModelMetrics): number | null {
 }
 
 function rawRangeValue(aa: AaModelMetrics, key: keyof AaMetricRanges): number | null {
+  if (key === "code") return aa.codingScore ?? 30;
+  if (key === "intel") return aa.intelligenceIndex ?? 30;
+  if (key === "designArena") return typeof aa.designArenaElo === "number" ? aa.designArenaElo : null;
   if (key === "work") return aa.gdpvalElo ?? null;
   if (key === "presentation") return aa.presentationElo ?? null;
   return creativeBuildElo(aa);
@@ -369,9 +381,14 @@ function rawRangeValue(aa: AaModelMetrics, key: keyof AaMetricRanges): number | 
 
 export function computeMetricRanges(catalog: readonly AaModelMetrics[]): AaMetricRanges {
   const ranges: AaMetricRanges = {};
-  for (const key of ["work", "presentation", "creativeBuild"] as const) {
+  for (const key of ["code", "intel", "designArena", "work", "presentation", "creativeBuild"] as const) {
     const values = catalog.map((m) => rawRangeValue(m, key)).filter((v): v is number => v !== null);
-    if (values.length >= 2) ranges[key] = { min: Math.min(...values), max: Math.max(...values) };
+    const baseline = BASELINE_METRIC_RANGES[key];
+    if (baseline) {
+      ranges[key] = { min: baseline.min, max: Math.max(baseline.max, ...values.filter(Number.isFinite)) };
+    } else if (values.length >= 2) {
+      ranges[key] = { min: Math.min(...values), max: Math.max(...values) };
+    }
   }
   return ranges;
 }
@@ -379,21 +396,18 @@ export function computeMetricRanges(catalog: readonly AaModelMetrics[]): AaMetri
 function metricValue(aa: AaModelMetrics, metric: Metric, ranges: AaMetricRanges): number | undefined {
   const pct = (value: number | undefined) => (typeof value === "number" ? clamp01(value / 100) : undefined);
   switch (metric) {
-    case "code":
-      return clamp01(((aa.codingScore ?? 30) - 20) / 45); // 20..65 -> 0..1
-    case "intel":
-      return clamp01(((aa.intelligenceIndex ?? 30) - 15) / 45); // 15..60 -> 0..1
     case "speed":
       return clamp01(Math.min(aa.outputSpeedTps ?? 80, 260) / 260);
     case "factual":
       return typeof aa.hallucinationRate === "number" ? clamp01(1 - aa.hallucinationRate) : undefined;
+    case "code":
+    case "intel":
     case "designArena":
-      return typeof aa.designArenaElo === "number" ? clamp01((aa.designArenaElo - 1260) / 135) : undefined; // 1260..1395 -> 0..1
     case "work":
     case "presentation":
     case "creativeBuild": {
       const raw = rawRangeValue(aa, metric);
-      const range = ranges[metric];
+      const range = ranges[metric] ?? BASELINE_METRIC_RANGES[metric];
       if (raw === null || !range || range.max <= range.min) return undefined;
       return clamp01((raw - range.min) / (range.max - range.min));
     }
@@ -458,6 +472,7 @@ export const FRONTIER_DEPTH = 2.6;
 export interface RankModelsOptions {
   models: readonly Model<Api>[];
   scopedKeys?: ReadonlySet<string>;
+  allowAcp?: boolean;
   catalog: readonly AaModelMetrics[];
   quota: QuotaSnapshot;
   openCircuits: ReadonlySet<string>;
@@ -476,6 +491,7 @@ export function rankModelsForHydra(options: RankModelsOptions): RankedModelCandi
   const {
     models,
     scopedKeys,
+    allowAcp,
     catalog,
     quota,
     openCircuits,
@@ -487,7 +503,7 @@ export function rankModelsForHydra(options: RankModelsOptions): RankedModelCandi
   const signal = isReliableHydraSignal(options.signal) ? options.signal : undefined;
 
   // Filter out API-priced/excluded providers first, then prefer user's scoped models when non-empty.
-  const allowedModels = models.filter((m) => hydraRoutable(m.provider));
+  const allowedModels = models.filter((m) => hydraRoutable(m.provider, { allowAcp }));
   const pool =
     scopedKeys && scopedKeys.size > 0
       ? allowedModels.filter((m) => scopedKeys.has(`${m.provider}/${m.id}`))

@@ -103,7 +103,7 @@ function bridgeGuide(plan: ToolPlan, options: { modeId: string; skills: SkillRef
   }
   lines.push("Antigravity owns each turn. Never route model inference through Pi or bypass a denied action with another tool.");
   if (plan.tools.length) {
-    lines.push("- Pi tools come from the MCP server `pi` (mcp_pi_<name>). Use your native file, search and terminal tools for workspace files; Pi's read/write/edit/ls/find/grep are not exported.");
+    lines.push("- Pi tools come from the MCP server `pi` (mcp_pi_<name>). Use your native file and search tools for workspace files and your native terminal for commands; Pi's read/write/edit/ls/find/grep/bash/powershell are not exported.");
     if (plan.viaCodemode.length) lines.push(`- Other Pi tools are reachable only from mcp_pi_codemode (\`return await tools.<name>({...})\`; \`await searchTools("query")\` finds them): ${summarizeNames(plan.viaCodemode)}.`);
     lines.push(`- A Pi tool still running after about 2.5 minutes answers with a call_id. Then call mcp_pi_${AWAIT_TOOL} with that call_id, repeating while it is still running. Never re-run the original call.`);
     if (plan.full.length) lines.push(`- Descriptions of ${plan.full.map(tool => tool.name).join(", ")} are shortened; the full text is in instructions.md in the pi MCP schema directory named in your system prompt.`);

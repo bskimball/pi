@@ -38,9 +38,9 @@ Changing models cancels recovery. If the client retains queued follow-ups after 
 
 Antigravity gets Pi's active `direct` tools through an authenticated, session-local loopback MCP server named `pi`, so it sees them as `mcp_pi_<name>`. Calls run through Pi's argument validation and tool hooks.
 
-- Pi's `read`, `write`, `edit`, `ls`, `find`, and `grep` are not exported because Antigravity's native file and search tools do the same job. `tool_search` and the ACP transport itself are not exported either.
-- `agy` declares MCP tools natively ("eager") smallest-first until roughly 55 KB of schemas, and leaves the rest lazy (name only). Per-tool `eager` settings are ignored on ACP-provided servers. Pi therefore shortens oversized tool descriptions to about 900 bytes each, keeping every parameter name, type, `required` list, and enum. It also keeps the exported set under 40 KB so the `task_*`, todo, and memory tools stay directly callable. The full descriptions go into the server's `instructions.md`.
-- Deferred tools (computer use, other MCP servers) and any tool trimmed for space stay reachable through `mcp_pi_codemode`. If codemode is not active, nothing is trimmed.
+- Pi's `read`, `write`, `edit`, `ls`, `find`, `grep`, `bash`, and `powershell` are not exported because Antigravity's native file, search, and terminal tools do the same jobs. `tool_search` and the ACP transport itself are not exported either.
+- `agy` declares MCP tools natively ("eager") smallest-first until roughly 55 KB of schemas, and leaves the rest lazy (name only). Per-tool `eager` settings are ignored on ACP-provided servers. Pi therefore targets about 900 bytes per tool and 40 KB in total, keeping each schema's parameter names, types, `required` list, and enums. Full descriptions are collected for the server's `instructions.md`.
+- Deferred tools (computer use, other MCP servers) and any tools moved out of the direct export for space stay reachable through `mcp_pi_codemode`. If codemode is not active, Pi keeps every otherwise-exportable tool and further shortens non-priority tool descriptions, stripping parameter descriptions if needed. If the schemas still cannot fit, Pi keeps them rather than dropping tools.
 - `agy` fails any MCP call after 180 seconds and ignores the ACP timeout setting. A Pi tool still running at 150 seconds is handed off: Antigravity gets a `call_id` and continues with `mcp_pi_pi_await_result`, while the Pi tool keeps running. Unfinished handed-off calls are cancelled when the turn ends.
 
 ## Workers

@@ -272,6 +272,7 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
     tier: ActiveHydraTier,
     signal?: HydraTurnSignalInput,
     cacheWarm = false,
+    allowAcp = false,
   ) {
     const scopeProviders = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
     const available = ctx.modelRegistry?.getAvailable?.() ?? [];
@@ -293,6 +294,7 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
       signal,
       currentModelKey: currentKey,
       cacheWarm,
+      allowAcp,
       usage: readUsageCounts(),
     });
   }
@@ -1110,7 +1112,7 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
           ? { ...lastJevTurnSignal, reasoningDepth: Math.max(profile.signal.reasoningDepth, lastJevTurnSignal.reasoningDepth) }
           : profile.signal
     );
-    const ranked = rankForCurrentScope(req.ctx, profile.tier, effectiveSignal, false);
+    const ranked = rankForCurrentScope(req.ctx, profile.tier, effectiveSignal, false, true);
     if (ranked.length === 0) {
       // Signal exhaustion explicitly so workers fail closed under a scope
       // instead of falling back to out-of-scope static models.

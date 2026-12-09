@@ -11,7 +11,7 @@ import { defaultUsagePath, readUsageCounts, USAGE_WINDOW_MS } from "../prompt-co
 import { clearParentCuaState, restoreMode, readPreferences, initialPreferences, toolsForFusion, toolsForMode, toolsForWork, writeParentCuaState } from "../prompt-commands/mode-state.ts";
 import { matchAaMetrics, parseAaModelPage, parseAaModelsHtml, parseDesignArenaLeaderboard, SEED_AA_MODELS, syncAaCatalog, readAaCatalog } from "../prompt-commands/hydra/aa-sync.ts";
 import { recordQuotaHeaders, quotaMultiplierForModel, quotaRemainingForModel, QUOTA_STALE_MS, syncQuotaSnapshot, readQuotaSnapshot } from "../prompt-commands/hydra/quota-sync.ts";
-import { computeAaUtility, rankModelsForHydra, selectThinkingForModel, subagentHydraProfile } from "../prompt-commands/hydra/scorer.ts";
+import { computeAaUtility, hydraRoutable, rankModelsForHydra, selectThinkingForModel, subagentHydraProfile } from "../prompt-commands/hydra/scorer.ts";
 import { resolveSubagentModelsAndThinking } from "../task/runtime/agent-discovery.ts";
 
 const builderUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "core/system-prompt.js")).href;
@@ -995,6 +995,43 @@ test("Hydra retains missing live speed measurements and qualifies Grok for resea
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("Hydra only ranks ACP on the subagent opt-in", () => {
+  const id = "gemini-4-argon";
+  const models: any[] = ["antigravity", "agy-acp", "google"].map(provider => ({ provider, id, reasoning: true }));
+  const options = {
+    models, catalog: SEED_AA_MODELS, openCircuits: new Set<string>(), tier: "max" as const,
+    quota: { schema: 1 as const, source: "none" as const, updatedAt: 0, providers: {} },
+  };
+  assert.equal(hydraRoutable("agy-acp"), false);
+  assert.equal(hydraRoutable("agy-acp", { allowAcp: true }), true);
+  const leadKeys = [`antigravity/${id}`];
+  assert.deepEqual(rankModelsForHydra(options).map(r => r.key), leadKeys);
+  assert.deepEqual(rankModelsForHydra({ ...options, allowAcp: false }).map(r => r.key), leadKeys);
+  const subagents = rankModelsForHydra({ ...options, allowAcp: true });
+  assert.deepEqual(subagents.map(r => r.key).sort(), [`agy-acp/${id}`, ...leadKeys]);
+  assert.equal(subagents[0]!.finalScore, subagents[1]!.finalScore, "ACP receives the same provider bonus as Antigravity");
+});
+
+test("Hydra ranks distinct frontier measurements above the baseline ceilings", () => {
+  const models: any[] = ["gpt-6.2-astra", "gpt-6.2-sol"].map(id => ({ provider: "openai", id, reasoning: true }));
+  const prototype = { ...SEED_AA_MODELS[0]!, codingScore: 63, intelligenceIndex: 59, designArenaElo: 1380 };
+  for (const [metric, domain, lower, higher] of [
+    ["codingScore", "coding", 66, 69],
+    ["intelligenceIndex", "reasoning", 62.19, 64.77],
+    ["designArenaElo", "design", 1459, 1460],
+  ] as const) {
+    // Hold the other measurements and provider constant to isolate each ceiling.
+    const catalog = models.map(({ id }, i) => ({ ...prototype, slug: id, releaseSlug: undefined, [metric]: i === 0 ? lower : higher }));
+    const ranked = rankModelsForHydra({
+      models, catalog, openCircuits: new Set(), tier: "max",
+      quota: { schema: 1, source: "none", updatedAt: 0, providers: {} },
+      signal: { domain, reasoningDepth: 3.8, depthConfidence: 1, domainConfidence: 1 },
+    });
+    assert.deepEqual(ranked.map(r => r.model.id), ["gpt-6.2-sol", "gpt-6.2-astra"], metric);
+    assert.ok(ranked[0]!.finalScore > ranked[1]!.finalScore, `${metric} does not tie at its old ceiling`);
+  }
+});
+
 test("Hydra stats scorer ranks AA models, respects quota/circuit health, and switches or holds cache-sticky models via /mode hydra", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-hydra-"));
   const saved = {
@@ -1512,6 +1549,11 @@ test("Hydra stats scorer ranks AA models, respects quota/circuit health, and swi
     pi.events.emit("pi:hydra:subagent-route", oracleRoute);
     assert.equal(oracleRoute.models?.[0], "claude-bridge/claude-opus-5-5", "oracle routes to the strongest reasoning model without a subscription-price penalty");
     assert.equal(oracleRoute.thinking, "high");
+
+    const acpModel = { provider: "agy-acp", id: "gemini-4-argon", reasoning: true };
+    const acpRoute: any = { agent: "oracle", ctx: { ...ctx, modelRegistry: { getAvailable: () => [acpModel] } } };
+    pi.events.emit("pi:hydra:subagent-route", acpRoute);
+    assert.deepEqual(acpRoute.models, ["agy-acp/gemini-4-argon"], "subagent listener opts in to ACP routing");
 
     // Machinist keeps its coding floor after an "approved"-style conversation turn.
     const conversationPayload: any = { reasoningDepth: 1.0, depthConfidence: 0.9, domain: "conversation", domainConfidence: 0.9, ctx };

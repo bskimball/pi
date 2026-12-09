@@ -3,7 +3,7 @@ import { DURATION_COLUMN, TREE, WidthText, cleanInline, fitLine, formatDuration 
 import { resultHeader } from "@pi/ui-kit/internal/presentation/tool-receipt.ts";
 import { padStartToWidth, safeTruncateToWidth, wrapPlainText } from "@pi/ui-kit/internal/presentation/safe-text-layout.ts";
 import { uiChromeEnabled } from "@pi/ui-kit/internal/presentation/presentation.ts";
-import type { AcpActivity } from "./activity.ts";
+import { inlineError, type AcpActivity } from "./activity.ts";
 
 const labels = { running: "running", completed: "done", failed: "failed", interrupted: "interrupted" } as const;
 
@@ -25,7 +25,7 @@ export function activityView(rows: readonly AcpActivity[], text: string, expande
   const preview = text ? text.slice(-4_000).split(/\r?\n/).slice(expanded ? -32 : -8) : [];
   return new WidthText(width => {
     const chrome = uiChromeEnabled();
-    const rail = (line: string, tone: "dim" | "toolOutput" = "toolOutput") =>
+    const rail = (line: string, tone: "dim" | "toolOutput" | "error" = "toolOutput") =>
       safeTruncateToWidth(`  ${theme.fg("dim", TREE.rail)} ${theme.fg(tone, line)}`, width);
     const lines: string[] = [];
     if (visible.length < rows.length) {
@@ -44,6 +44,8 @@ export function activityView(rows: readonly AcpActivity[], text: string, expande
       } else {
         lines.push(resultHeader(theme, width, row.status === "interrupted" ? "failed" : row.status, name, () => arg, "", rightColumn(row, theme)));
       }
+      const error = expanded && row.status === "failed" ? inlineError(row.error) : "";
+      if (error) lines.push(chrome ? rail(error, "error") : safeTruncateToWidth(`  ${error}`, width));
     }
     const maxLines = expanded ? 32 : 8;
     const innerWidth = chrome ? Math.max(8, width - 4) : width;
