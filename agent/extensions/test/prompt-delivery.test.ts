@@ -127,7 +127,7 @@ test("mode, memory and profile sections survive Pi and claude-bridge projection"
       }
       assert.match(current, new RegExp(marker));
       const nativeCards: Record<string, string> = {
-        apex: REGULAR_SYSTEM_BLOCK, "apex-orchestrate": ORCHESTRATE_SYSTEM_BLOCK,
+        apex: REGULAR_SYSTEM_BLOCK, utopia: UTOPIA_SYSTEM_BLOCK, "apex-orchestrate": ORCHESTRATE_SYSTEM_BLOCK,
         fusion: FUSION_PREFACE + FUSION_SYSTEM_BLOCK,
       };
       assert.deepEqual(nativeGuidance, { mode, instructions: nativeCards[mode] ?? "" });

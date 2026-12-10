@@ -1868,6 +1868,26 @@ test("Hydra stats scorer ranks AA models, respects quota/circuit health, and swi
     pi.setModel = trackedSetModel;
     assert.equal(modelSwitches.includes(utopiaSlot), false, "switching into Hydra-owned Utopia does not apply the stale slot model");
     assert.equal(`${ctx.model.provider}/${ctx.model.id}`, `${solModel.provider}/${solModel.id}`, "warm eligible lead is held across the switch");
+
+    // A user-selected agy-acp lead stays sticky entering Utopia, after agent_end
+    // clears manualPin, and across Jev turn signals (still adjusting thinking),
+    // while explicit /jippity scope switches away to OpenAI.
+    const acpLead = { provider: "agy-acp", id: "gemini-4-neon", reasoning: true };
+    await commands.mode("apex", ctx);
+    ctx.model = acpLead;
+    currentThinking = "medium";
+    await commands.mode("utopia", ctx);
+    assert.equal(`${ctx.model.provider}/${ctx.model.id}`, "agy-acp/gemini-4-neon", "entering Utopia holds a healthy agy-acp lead");
+    for (const h of handlers.agent_end ?? []) await h({}, ctx);
+    const acpTurnSignal: any = { reasoningDepth: 3.6, depthConfidence: 0.9, domain: "reasoning", domainConfidence: 0.9, ctx };
+    pi.events.emit("pi:jev:turn-signal", acpTurnSignal);
+    await acpTurnSignal.promise;
+    assert.equal(`${ctx.model.provider}/${ctx.model.id}`, "agy-acp/gemini-4-neon", "agy-acp lead stays sticky across turns after agent_end");
+    assert.equal(acpTurnSignal.switchedModel, false);
+    assert.equal(currentThinking, "high", "sticky agy-acp lead still receives per-turn thinking adjustment (clamped to supported high)");
+    await commands.jippity("on", ctx);
+    assert.equal(ctx.model.provider, "openai", "explicit /jippity scope overrides sticky agy-acp lead");
+    await commands.jippity("off", ctx);
   } finally {
     for (const [key, value] of Object.entries({
       PI_CODING_AGENT_DIR: saved.dir,

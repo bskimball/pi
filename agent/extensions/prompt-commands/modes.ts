@@ -346,12 +346,34 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
           };
           return;
         }
+        const scope = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
+        const currentKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+        const acpHealthy = !!ctx.model && !!currentKey && ctx.model.provider === "agy-acp"
+          && (!scope || scope.has(ctx.model.provider))
+          && quotaMultiplierForModel(ctx.model.provider, ctx.model.id, tier, openCircuitsFor([currentKey]), readQuotaSnapshot()).multiplier > 0;
+        if (acpHealthy && !forceModelPick) {
+          const nextThinking = signal ? selectThinkingForModel(ctx.model!, tier, signal) : pi.getThinkingLevel();
+          if (nextThinking !== pi.getThinkingLevel()) {
+            pi.setThinkingLevel(nextThinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+            const actualThinking = pi.getThinkingLevel();
+            const activeChoice = usesPersistentSidekick(state.mode) ? state.fusion?.lead : state.models[state.mode];
+            if (activeChoice) {
+              activeChoice.thinking = actualThinking;
+              persist();
+            }
+          }
+          outcome = {
+            summary: `${currentKey} (${pi.getThinkingLevel()}, sticky ACP lead)`,
+            model: currentKey!,
+            thinking: pi.getThinkingLevel(),
+            switchedModel: false,
+          };
+          return;
+        }
         const cacheWarm = !forceModelPick && isSessionCacheWarm(ctx);
         const ranked = rankForCurrentScope(ctx, tier, signal, cacheWarm);
         const winner = ranked[0];
-        const currentKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
         // A missing catalog match is not itself evidence that an available model is unhealthy.
-        const scope = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
         const allowed = (ctx.modelRegistry?.getAvailable?.() ?? []).filter(m =>
           hydraRoutable(m.provider) && (!scope || scope.has(m.provider)));
         const scopedKeys = new Set((ctx.scopedModels ?? []).map(({ model }: any) => `${model.provider}/${model.id}`));
@@ -402,6 +424,7 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
                 sidekickProfile.tier,
                 sidekickProfile.signal,
                 false,
+                true,
               );
               const sidekickWinner = sidekickRanked[0] ?? winner;
               const existingSidekick = state.fusion?.sidekick;
@@ -474,6 +497,7 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
                 sidekickProfile.tier,
                 sidekickProfile.signal,
                 false,
+                true,
               );
               const sidekickWinner = sidekickRanked[0] ?? winner;
               const nextPair: FusionPair = {
@@ -796,7 +820,9 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
       persist();
       announce();
       publishPair(ctx);
-      return nextTier === "off" ? undefined : routeWithHydra(ctx, nextTier, undefined, true, token);
+      return nextTier === "off"
+        ? undefined
+        : routeWithHydra(ctx, nextTier, undefined, !(ctx.model?.provider === "agy-acp" && !state.hydraScope), token);
     });
     if (!configured) return;
     const picked = configured.value;
@@ -1029,7 +1055,8 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
         if (Date.now() - aaSnap.updatedAt > AA_STALE_MS) {
           syncAaCatalog().catch(() => undefined);
         }
-        const routed = await routeWithHydra(ctx, startupHydra, undefined, fresh || !isSessionCacheWarm(ctx), restoreToken);
+        const forcePick = (fresh || !isSessionCacheWarm(ctx)) && !(ctx.model?.provider === "agy-acp" && !state.hydraScope);
+        const routed = await routeWithHydra(ctx, startupHydra, undefined, forcePick, restoreToken);
         if (routed?.switchedModel) lifecycle.modelBlocked = false;
       }
     } catch (error) {
@@ -1203,11 +1230,12 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
     const options = event.systemPromptOptions;
     let nativeGuidance = "";
     if (state.mode === "apex") nativeGuidance = regular;
+    else if (state.mode === "utopia") nativeGuidance = utopia || regular;
     else if (state.mode === "apex-orchestrate") nativeGuidance = orchestrate;
     else if (state.mode === "fusion") nativeGuidance = fusionPreface + fusion;
     if (ctx?.model?.provider === "agy-acp") {
       const workCard = joinPromptAppends(work, workToolGuidance(options, pi.getActiveTools()));
-      const acpCard = state.mode === "work" ? workCard : state.mode === "utopia" ? utopia || regular : state.mode === "pi" ? piBlock : nativeGuidance;
+      const acpCard = state.mode === "work" ? workCard : state.mode === "pi" ? piBlock : nativeGuidance;
       pi.events.emit("pi:antigravity:mode", { mode: state.mode, instructions: acpCard });
     }
     pi.events.emit("pi:modes:guidance", { mode: state.mode, instructions: nativeGuidance });

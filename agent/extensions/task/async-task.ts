@@ -804,7 +804,12 @@ Available agents:
 ${apexAgentCatalog}
 
 At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
-  const taskStartUtopiaDescription = taskStartFullDescription.replace(apexAgentCatalog, utopiaAgentCatalog);
+  const taskStartUtopiaDescription = `Start a warm reusable sidekick or an isolated specialist in the background. Utopia is inline-first for bounded coherent edits, while multi-file recon, iterative edit/test/lint/build loops, mechanical sweeps, and desktop automation go to \`sidekick\` (\`task_start\`, agent \`sidekick\`). Start disjoint units together in one message for parallel workers. An idle sidekick is reused with its cached context up to ~100k tokens: pass \`reuse: "task_N"\` to continue a specific idle sidekick, omit it to continue the earliest idle one, or pass \`context: "fresh"\` to start clean without parking idle sidekicks (keep idle sidekicks warm until finished; close one-shot specialists when accepted). Use \`task_send\` prompt for at most one corrective pass per unit. Stay conversational while workers run: completion wakes an idle lead; retrieve reports with \`task_wait\`, and wait immediately only when the next action requires the result.
+
+Available agents:
+${utopiaAgentCatalog}
+
+At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
   const taskStartOrchestrateDescription = taskStartFullDescription
     .replace(
       "Multi-file, long-running, or frontend work may remain inline in regular mode.",
