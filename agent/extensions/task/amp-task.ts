@@ -638,7 +638,7 @@ export default function (pi: ExtensionAPI) {
         return { content: [{ type: "text", text }], isError: true, details: {} };
       }
       if (isFusionOnlyAgent(params.agent)) {
-        const text = `sidekick is Fusion-only — ${params.agent} cannot run in this mode; switch to Fusion or dispatch an Apex specialist.`;
+        const text = `sidekick is Fusion/Utopia-only — ${params.agent} cannot run in this mode; switch to Fusion or Utopia, or dispatch an Apex specialist.`;
         return { content: [{ type: "text", text }], isError: true, details: {} };
       }
       if (

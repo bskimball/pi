@@ -348,6 +348,12 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
         }
         const scope = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
         const currentKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+        const isFusionSidekickEligible = (sidekick: ModelChoice | undefined, profileTier: ActiveHydraTier): boolean => {
+          if (!sidekick) return false;
+          if (scope && !scope.has(sidekick.provider)) return false;
+          const key = `${sidekick.provider}/${sidekick.modelId}`;
+          return quotaMultiplierForModel(sidekick.provider, sidekick.modelId, profileTier, openCircuitsFor([key]), readQuotaSnapshot()).multiplier > 0;
+        };
         const acpHealthy = !!ctx.model && !!currentKey && ctx.model.provider === "agy-acp"
           && (!scope || scope.has(ctx.model.provider))
           && quotaMultiplierForModel(ctx.model.provider, ctx.model.id, tier, openCircuitsFor([currentKey]), readQuotaSnapshot()).multiplier > 0;
@@ -428,12 +434,11 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
               );
               const sidekickWinner = sidekickRanked[0] ?? winner;
               const existingSidekick = state.fusion?.sidekick;
-              const scopeProviders = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
               const nextPair: FusionPair = {
                 lead: choice,
-                // Keep an existing sidekick only while it satisfies the active Hydra scope.
-                sidekick: existingSidekick && (!scopeProviders || scopeProviders.has(existingSidekick.provider))
-                  ? existingSidekick
+                // Keep an existing sidekick only while it satisfies the active Hydra scope and remains healthy.
+                sidekick: isFusionSidekickEligible(existingSidekick, sidekickProfile.tier)
+                  ? existingSidekick!
                   : {
                     provider: sidekickWinner.model.provider,
                     modelId: sidekickWinner.model.id,
@@ -487,11 +492,10 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
               persist();
             }
           }
-          // The lead held, but an active Hydra scope may still invalidate the Fusion sidekick.
+          // The lead held, but an active Hydra scope or quota/circuit cooldown may invalidate the Fusion sidekick.
           if (usesPersistentSidekick(state.mode) && state.fusion) {
-            const scopeProviders = state.hydraScope ? HYDRA_SCOPE_PROVIDERS[state.hydraScope] : undefined;
-            if (scopeProviders && !scopeProviders.has(state.fusion.sidekick.provider)) {
-              const sidekickProfile = subagentHydraProfile("sidekick", tier);
+            const sidekickProfile = subagentHydraProfile("sidekick", tier);
+            if (!isFusionSidekickEligible(state.fusion.sidekick, sidekickProfile.tier)) {
               const sidekickRanked = rankForCurrentScope(
                 ctx,
                 sidekickProfile.tier,
@@ -499,31 +503,34 @@ export function registerModes(pi: ExtensionAPI, regular: string, orchestrate: st
                 false,
                 true,
               );
-              const sidekickWinner = sidekickRanked[0] ?? winner;
-              const nextPair: FusionPair = {
-                lead: { provider: activeModel.provider, modelId: activeModel.id, thinking: pi.getThinkingLevel() },
-                sidekick: {
-                  provider: sidekickWinner.model.provider,
-                  modelId: sidekickWinner.model.id,
-                  thinking: sidekickWinner.recommendedThinking,
-                },
-              };
-              const request: {
-                fusion: FusionPair;
-                acknowledged?: boolean;
-                error?: string;
-                promise?: Promise<void>;
-                rollback?: () => Promise<void>;
-              } = { fusion: structuredClone(nextPair) };
-              pi.events.emit("pi:fusion:configure", request);
-              if (!request.acknowledged) {
-                throw new Error(`${labels[state.mode]} runtime did not acknowledge sidekick configuration.`);
+              const outOfScope = Boolean(scope && !scope.has(state.fusion.sidekick.provider));
+              const sidekickWinner = sidekickRanked[0] ?? (outOfScope ? winner : undefined);
+              if (sidekickWinner) {
+                const nextPair: FusionPair = {
+                  lead: { provider: activeModel.provider, modelId: activeModel.id, thinking: pi.getThinkingLevel() },
+                  sidekick: {
+                    provider: sidekickWinner.model.provider,
+                    modelId: sidekickWinner.model.id,
+                    thinking: sidekickWinner.recommendedThinking,
+                  },
+                };
+                const request: {
+                  fusion: FusionPair;
+                  acknowledged?: boolean;
+                  error?: string;
+                  promise?: Promise<void>;
+                  rollback?: () => Promise<void>;
+                } = { fusion: structuredClone(nextPair) };
+                pi.events.emit("pi:fusion:configure", request);
+                if (!request.acknowledged) {
+                  throw new Error(`${labels[state.mode]} runtime did not acknowledge sidekick configuration.`);
+                }
+                rollback = request.rollback;
+                if (request.promise) await request.promise;
+                if (request.error) throw new Error(request.error);
+                state.fusion = nextPair;
+                persist();
               }
-              rollback = request.rollback;
-              if (request.promise) await request.promise;
-              if (request.error) throw new Error(request.error);
-              state.fusion = nextPair;
-              persist();
             }
           }
           publishPair(ctx);

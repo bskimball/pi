@@ -330,7 +330,7 @@ test("Fusion runtime rejects roster dispatch and preserves an existing busy gate
     assert.doesNotMatch(tools.get("task_chain").parameters.properties.steps.items.properties.agent.description, /sidekick/);
     const apexSyncSidekick = await tools.get("task").execute("call", { agent: "sidekick", prompt: "do work" }, undefined, undefined, ctx);
     assert.equal(apexSyncSidekick.isError, true);
-    assert.match(apexSyncSidekick.content[0].text, /Fusion-only.*switch to Fusion/);
+    assert.match(apexSyncSidekick.content[0].text, /Fusion\/Utopia-only.*switch to Fusion or Utopia/);
     const apexAsyncSidekick = await tools.get("task_start").execute("call", { agent: "sidekick", prompt: "do work" }, undefined, undefined, ctx);
     assert.equal(apexAsyncSidekick.isError, true);
     assert.match(apexAsyncSidekick.content[0].text, /Fusion.*only.*switch to Fusion/);
@@ -344,12 +344,12 @@ test("Fusion runtime rejects roster dispatch and preserves an existing busy gate
     const utopiaSyncSidekick = await tools.get("task").execute("call", { agent: "sidekick", prompt: "do work", cwd: missingCwd }, undefined, undefined, ctx);
     assert.equal(utopiaSyncSidekick.isError, true);
     assert.match(utopiaSyncSidekick.content[0].text, /does not exist/, "Utopia sync sidekick is forwarded through task_start validation");
-    assert.doesNotMatch(utopiaSyncSidekick.content[0].text, /Fusion-only/);
+    assert.doesNotMatch(utopiaSyncSidekick.content[0].text, /Fusion\/Utopia-only/);
     emitBus("pi:modes:changed", { mode: "apex" });
     process.env.PI_BEHAVIOR_MODE = "apex";
     const apexChainSidekick = await tools.get("task_chain").execute("call", { steps: [{ agent: "sidekick", prompt: "do work" }] }, undefined, undefined, ctx);
     assert.equal(apexChainSidekick.isError, true);
-    assert.match(apexChainSidekick.content[0].text, /Fusion-only.*step 1.*switch to Fusion|Fusion-only.*switch to Fusion.*step 1/);
+    assert.match(apexChainSidekick.content[0].text, /Fusion\/Utopia-only.*step 1.*switch to Fusion or Utopia|Fusion\/Utopia-only.*switch to Fusion or Utopia.*step 1/);
     const apexSyncCrew = await tools.get("task").execute("call", { agent: "clerk", prompt: "do work" }, undefined, undefined, ctx);
     assert.equal(apexSyncCrew.isError, true);
     assert.match(apexSyncCrew.content[0].text, /Work-only.*switch to Work/);

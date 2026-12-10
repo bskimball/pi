@@ -2741,7 +2741,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
         }
         if (isFusionOnlyAgent(step.agent)) {
           return textResult(
-            `sidekick is Fusion-only — ${step.agent} cannot run in this mode at step ${i + 1}; switch to Fusion or dispatch an Apex specialist.`,
+            `sidekick is Fusion/Utopia-only — ${step.agent} cannot run in this mode at step ${i + 1}; switch to Fusion or Utopia, or dispatch an Apex specialist.`,
             true,
           );
         }
