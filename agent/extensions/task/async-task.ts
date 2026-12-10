@@ -333,6 +333,7 @@ interface WorkerView {
   id: string;
   agent: string;
   mission: string;
+  sessionFile?: string;
   model?: string;
   thinking?: string;
   lifecycle: WorkerLifecycle;
@@ -1115,6 +1116,7 @@ At most ${MAX_LIVE_WORKERS} live workers; each holds a slot until task_close.`;
     id: worker.id,
     agent: worker.agent,
     mission: worker.mission,
+    ...(worker.sessionFile ? { sessionFile: worker.sessionFile } : {}),
     model: worker.model,
     thinking: worker.thinking,
     lifecycle: worker.lifecycle,
