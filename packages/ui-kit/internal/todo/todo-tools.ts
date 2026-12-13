@@ -998,7 +998,6 @@ export function installTodoTools(pi: ExtensionAPI): void {
   function renderPanel(): void {
     const ctx = currentCtx;
     if (!ctx?.hasUI || ctx.mode !== "tui") return;
-    if (process.env.PI_BEHAVIOR_MODE === "pi") { clearPanel(); return; }
     if (!dockHasSurface()) {
       if (interaction.mounted) clearPanel();
       return;
