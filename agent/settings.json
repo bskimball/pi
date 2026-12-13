@@ -2,7 +2,7 @@
   "defaultModel": "gemini-4-neon",
   "defaultProvider": "google-ai-ultra",
   "defaultThinkingLevel": "medium",
-  "lastChangelogVersion": "1.9.1",
+  "lastChangelogVersion": "1.10.0",
   "packages": [
     "npm:@ff-labs/pi-fff",
     "npm:pi-intercom",
@@ -39,15 +39,33 @@
     "reserveTokens": 16384,
     "keepRecentTokens": 20000,
     "modelOverrides": {
-      "openai/gpt-6.3-astra": { "reserveTokens": 650000 },
-      "google-ai-ultra/gemini-4-neon": { "reserveTokens": 648576 },
-      "google-ai-ultra/gemini-4-carbon": { "reserveTokens": 648576 },
-      "google-ai-ultra/gemini-4-hydrogen": { "reserveTokens": 648576 },
-      "claude-bridge/claude-opus-5-5": { "reserveTokens": 600000 },
-      "claude-bridge/claude-sonnet-5-5": { "reserveTokens": 600000 },
-      "claude-bridge/claude-haiku-5-5": { "reserveTokens": 600000 },
-      "claude-bridge/claude-fable-5-2": { "reserveTokens": 600000 },
-      "xai/grok-4.7": { "reserveTokens": 100000 }
+      "openai/gpt-6.3-astra": {
+        "reserveTokens": 650000
+      },
+      "google-ai-ultra/gemini-4-neon": {
+        "reserveTokens": 648576
+      },
+      "google-ai-ultra/gemini-4-carbon": {
+        "reserveTokens": 648576
+      },
+      "google-ai-ultra/gemini-4-hydrogen": {
+        "reserveTokens": 648576
+      },
+      "claude-bridge/claude-opus-5-5": {
+        "reserveTokens": 600000
+      },
+      "claude-bridge/claude-sonnet-5-5": {
+        "reserveTokens": 600000
+      },
+      "claude-bridge/claude-haiku-5-5": {
+        "reserveTokens": 600000
+      },
+      "claude-bridge/claude-fable-5-2": {
+        "reserveTokens": 600000
+      },
+      "xai/grok-4.7": {
+        "reserveTokens": 100000
+      }
     }
   },
   "hideThinkingBlock": false,
