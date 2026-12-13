@@ -178,11 +178,17 @@ export function createFooterRuntime(
 
   class KitFooter implements Component {
     private unsubscribe: () => void;
+    private owner: TUI;
+    private theme: Theme;
+    private footerData: ReadonlyFooterDataProvider;
     constructor(
-      private owner: TUI,
-      private theme: Theme,
-      private footerData: ReadonlyFooterDataProvider,
+      owner: TUI,
+      theme: Theme,
+      footerData: ReadonlyFooterDataProvider,
     ) {
+      this.owner = owner;
+      this.theme = theme;
+      this.footerData = footerData;
       this.unsubscribe = footerData.onBranchChange(() => owner.requestRender());
     }
     render(width: number): string[] {

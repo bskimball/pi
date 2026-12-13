@@ -350,9 +350,10 @@ registration; see the mcp.json section above.
 `enabledModels` is intentionally omitted so `/model` and Ctrl+P see every configured
 provider without a scope allowlist. Compaction is not overridden in this file; Pi-native defaults apply (`reserveTokens` 16384 for summary headroom, `keepRecentTokens` 20000 for the retained recent tail).
 
-Use `/login google-ai-ultra` for the native Google subscription. The lead and
-named specialist defaults use `google-ai-ultra`; specialists retain their
-non-Google fallbacks. Persistent sidekicks use their selected mode pairing.
+Use `/login google-ai-ultra` for the native Google subscription. The lead
+uses `google-ai-ultra` by default. Named specialists' static primaries and
+fallbacks come from their agent Markdown; Gemini entries there use `google-ai-ultra`.
+Persistent sidekicks use their selected mode pairing.
 `extensions` excludes `extensions/antigravity-native/index.ts` without deleting
 it or the old sessions. The native provider does not use Antigravity credentials
 or quota. Under [Google's plan and data terms](https://ai.dev/connect), Google

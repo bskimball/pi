@@ -5,7 +5,6 @@ model: google-ai-ultra/gemini-4-hydrogen
 fallbackModels:
   - openai/gpt-6.1-terra
   - claude-bridge/claude-sonnet-5-5
-  - muse-code/muse-spark-1.3-contributor
   - xai/grok-composer-2.5-fast
   - 'cloudflare-workers-ai/@cf/google/gemma-4-26b-a4b-it'
 thinking: medium

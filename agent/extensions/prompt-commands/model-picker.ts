@@ -28,16 +28,27 @@ export class FusionModelPicker implements Component, Focusable {
   private visibleRows = 8;
   private scoped: boolean;
   private scopedModels: PickerModel[];
+  private title: string;
+  private models: PickerModel[];
+  private previous: string | undefined;
+  private theme: Theme;
+  private terminalRows: () => number;
+  private done: (model: PickerModel | undefined) => void;
 
   constructor(
-    private title: string,
-    private models: PickerModel[],
+    title: string,
+    models: PickerModel[],
     scopedIds: ReadonlySet<string>,
-    private previous: string | undefined,
-    private theme: Theme,
-    private terminalRows: () => number,
-    private done: (model: PickerModel | undefined) => void,
+    previous: string | undefined,
+    theme: Theme,
+    terminalRows: () => number,
+    done: (model: PickerModel | undefined) => void,
   ) {
+    this.title = title;
+    this.previous = previous;
+    this.theme = theme;
+    this.terminalRows = terminalRows;
+    this.done = done;
     this.models = sortModels(models, previous);
     this.scopedModels = this.models.filter(model => scopedIds.has(identity(model)));
     this.scoped = this.scopedModels.length > 0;

@@ -1,11 +1,11 @@
 ---
 name: artisan
 description: Visual design and UI specialist for substantial frontend, redesign, design-system, or interaction-polish work requiring separate creative judgment, plus diagrams, slides, and data visualization. Ordinary frontend implementation stays with the lead in regular mode.
-model: google-ai-ultra/gemini-4-neon
+model: openai/gpt-6.3-astra
 fallbackModels:
   - claude-bridge/claude-opus-5-5
-  - google-ai-ultra/gemini-4-carbon
-  - openai/gpt-6.2-astra
+  - google-ai-ultra/gemini-4-neon
+  - muse-code/muse-ember-1.1
 thinking: high
 tools: read, ffgrep, fffind, ls, bash, edit, write, task, lsp
 inheritSkills: true

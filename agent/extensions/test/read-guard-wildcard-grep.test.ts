@@ -3,7 +3,12 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import readGuard, { isWildcardOnlyGrepPattern } from "../read-guard.ts";
+import readGuard, {
+  isWildcardOnlyGrepPattern,
+  MAX_LIVE_IMAGES,
+  PRUNED_IMAGE_NOTE,
+  pruneStaleImages,
+} from "../read-guard.ts";
 
 const BLOCKED = [
   ".*",
@@ -52,7 +57,16 @@ function collectToolCall(register: typeof readGuard) {
     },
   } as never);
   assert.ok(hooks.length >= 1);
-  return (event: unknown) => hooks[0](event, { cwd: process.cwd() });
+  return (event: unknown) => {
+    const prior = process.env.PI_BEHAVIOR_MODE;
+    delete process.env.PI_BEHAVIOR_MODE;
+    try {
+      return hooks[0](event, { cwd: process.cwd() });
+    } finally {
+      if (prior === undefined) delete process.env.PI_BEHAVIOR_MODE;
+      else process.env.PI_BEHAVIOR_MODE = prior;
+    }
+  };
 }
 
 describe("tool_call grep wildcard guard", () => {
@@ -184,6 +198,98 @@ describe("text re-read guard", () => {
       assert.equal((readCall() as { block?: boolean } | undefined)?.block, true);
       for (const onTree of trees) onTree();
       assert.equal(readCall(), undefined, "tree navigation can remove the copy, so the next read is allowed");
+    } finally {
+      if (prior === undefined) delete process.env.PI_BEHAVIOR_MODE;
+      else process.env.PI_BEHAVIOR_MODE = prior;
+    }
+  });
+});
+
+describe("pruneStaleImages", () => {
+  const img = (id: string) => ({ type: "image", data: id, mimeType: "image/png" });
+  const txt = (text: string) => ({ type: "text", text });
+
+  it("leaves messages untouched when image count is within the live limit", () => {
+    const messages = [
+      { role: "toolResult", content: [txt("a"), img("img-1"), img("img-2")] },
+      { role: "toolResult", content: [img("img-3"), img("img-4")] },
+    ];
+    const result = pruneStaleImages(messages, MAX_LIVE_IMAGES);
+    assert.equal(result.pruned, 0);
+    assert.strictEqual(result.messages, messages);
+  });
+
+  it("prunes only the oldest images beyond maxLiveImages while keeping newest intact", () => {
+    const messages = [
+      { role: "toolResult", content: [txt("first"), img("img-1"), img("img-2")] },
+      { role: "assistant", content: [txt("looks good")] },
+      { role: "toolResult", content: [img("img-3"), img("img-4")] },
+      { role: "toolResult", content: [img("img-5"), img("img-6")] },
+    ];
+    const result = pruneStaleImages(messages, 4);
+    assert.equal(result.pruned, 2);
+    assert.deepEqual(result.messages[0]?.content, [
+      txt("first"),
+      txt(PRUNED_IMAGE_NOTE),
+      txt(PRUNED_IMAGE_NOTE),
+    ]);
+    assert.strictEqual(result.messages[1], messages[1]);
+    assert.strictEqual(result.messages[2], messages[2]);
+    assert.strictEqual(result.messages[3], messages[3]);
+  });
+
+  it("never truncates images in the final message even when it exceeds maxLiveImages", () => {
+    const messages = [
+      { role: "toolResult", content: [img("old-1")] },
+      { role: "toolResult", content: [img("new-1"), img("new-2"), img("new-3"), img("new-4"), img("new-5")] },
+    ];
+    const result = pruneStaleImages(messages, 4);
+    assert.equal(result.pruned, 1);
+    assert.deepEqual(result.messages[0]?.content, [txt(PRUNED_IMAGE_NOTE)]);
+    assert.strictEqual(result.messages[1], messages[1]);
+  });
+
+  it("clears the duplicate-image read guard when context pruning drops an earlier image", async () => {
+    const prior = process.env.PI_BEHAVIOR_MODE;
+    delete process.env.PI_BEHAVIOR_MODE;
+    const dir = mkdtempSync(path.join(tmpdir(), "read-guard-img-"));
+    const file = path.join(dir, "shot.png");
+    writeFileSync(file, "png-bytes");
+    let onToolCall: ((event: unknown, ctx: { cwd: string }) => unknown) | undefined;
+    let onToolResult: ((event: unknown, ctx: { cwd: string }) => unknown) | undefined;
+    let onContext: ((event: unknown) => unknown) | undefined;
+    readGuard({
+      on(name: string, fn: (...args: unknown[]) => unknown) {
+        if (name === "tool_call") onToolCall = fn as typeof onToolCall;
+        if (name === "tool_result") onToolResult = fn as typeof onToolResult;
+        if (name === "context") onContext = fn as typeof onContext;
+      },
+    } as never);
+    assert.ok(onToolCall && onToolResult && onContext);
+    const ctx = { cwd: dir };
+    try {
+      await onToolResult({
+        type: "tool_result",
+        toolName: "read",
+        isError: false,
+        input: { path: file },
+        content: [img("shot-data")],
+      }, ctx);
+      const blocked = onToolCall({ type: "tool_call", toolName: "read", input: { path: file } }, ctx) as { block?: boolean } | undefined;
+      assert.equal(blocked?.block, true, "re-read is blocked while image is still live");
+
+      const ctxOut = onContext({
+        type: "context",
+        messages: [
+          { role: "toolResult", content: [img("shot-data")] },
+          { role: "toolResult", content: [img("a"), img("b"), img("c"), img("d")] },
+        ],
+      }) as { messages?: Array<{ content?: unknown[] }> } | undefined;
+      assert.ok(ctxOut?.messages);
+      assert.deepEqual(ctxOut?.messages?.[0]?.content, [txt(PRUNED_IMAGE_NOTE)]);
+
+      const afterPrune = onToolCall({ type: "tool_call", toolName: "read", input: { path: file } }, ctx);
+      assert.equal(afterPrune, undefined, "re-read is allowed once pruning removed the earlier image");
     } finally {
       if (prior === undefined) delete process.env.PI_BEHAVIOR_MODE;
       else process.env.PI_BEHAVIOR_MODE = prior;

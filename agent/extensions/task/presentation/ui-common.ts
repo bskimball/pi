@@ -194,10 +194,15 @@ export function fitLine(left: string, right: string, width: number): string {
 }
 
 export class WidthText implements Component {
+  private build: (width: number) => string[];
+  private fallback: string;
   constructor(
-    private build: (width: number) => string[],
-    private fallback = "[display unavailable]",
-  ) {}
+    build: (width: number) => string[],
+    fallback = "[display unavailable]",
+  ) {
+    this.build = build;
+    this.fallback = fallback;
+  }
   render(width: number): string[] {
     return renderLinesSafely(this.build, width, this.fallback);
   }

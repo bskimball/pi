@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 
 export interface MuseModel {
   id: string;
@@ -56,4 +58,15 @@ export function museCatalog(): { models: MuseModel[]; defaultId: string } {
   }
   if (!defaultId || !models.has(defaultId)) throw new Error("Muse chat model catalog has no default model. Run Muse Code to refresh its catalog.");
   return { models: [...models.values()], defaultId };
+}
+
+const execFileAsync = promisify(execFile);
+
+/** Ask the CLI to rewrite its on-disk catalog. `exec --list-models` is what persists newly released chat models. */
+export async function refreshMuseCatalog(): Promise<void> {
+  await execFileAsync(museBinary(), ["exec", "--list-models", "--provider", "meta", "--no-session-log"], {
+    timeout: 20_000,
+    windowsHide: true,
+    maxBuffer: 1_048_576,
+  });
 }

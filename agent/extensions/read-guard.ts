@@ -12,6 +12,9 @@
 //    is blocked. One confirmation re-read stays allowed. An edit, a write,
 //    or a changed mtime/size clears it. Compaction clears it too, because
 //    the earlier copy is no longer in context.
+// 5. Stale-image context pruning: keep at most MAX_LIVE_IMAGES image blocks
+//    across prior turns (always keeping the latest message's images intact)
+//    so superseded screenshots do not accumulate across long UI sessions.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -32,6 +35,13 @@ const RESIZE_MIN_BASE64_CHARS = 256 * 1024;
 
 /** Bash output size that triggers the piping advisory. */
 const BASH_ADVISORY_CHARS = 20 * 1024;
+
+/** Maximum image blocks kept live across earlier context turns. */
+export const MAX_LIVE_IMAGES = 4;
+
+/** Lightweight placeholder inserted when an older image block is pruned. */
+export const PRUNED_IMAGE_NOTE =
+  "[Earlier image pruned from context to save tokens; re-read if needed.]";
 
 const WILDCARD_ONLY =
   /^(?:\.\*|\.\+|\[\\s\\S\][*+]|\[\\S\\s\][*+]|\[\\w\\W\][*+]|\[\\W\\w\][*+]|\[\\d\\D\][*+]|\[\\D\\d\][*+])$/;
@@ -96,6 +106,78 @@ function resolveReadPath(raw: string, cwd: string): string {
 
 function formatMb(base64Chars: number): string {
   return (base64Chars / (1024 * 1024)).toFixed(1);
+}
+
+/**
+ * Replace image blocks older than the most recent `maxLiveImages` with a short
+ * text placeholder. All images in the final message are always kept intact so a
+ * multi-image turn is never truncated on arrival. Returns the original array
+ * reference when nothing needs pruning.
+ */
+export function pruneStaleImages<T>(
+  messages: readonly T[],
+  maxLiveImages = MAX_LIVE_IMAGES,
+): { messages: T[]; pruned: number } {
+  const limit = Math.max(0, Math.floor(maxLiveImages));
+  const lastIndex = messages.length - 1;
+  if (lastIndex < 0) return { messages: messages as T[], pruned: 0 };
+
+  const contentOf = (msg: T): unknown[] | undefined => {
+    if (!msg || typeof msg !== "object" || !("content" in msg)) return undefined;
+    const raw = (msg as { content?: unknown }).content;
+    return Array.isArray(raw) ? raw : undefined;
+  };
+
+  let totalImages = 0;
+  for (const msg of messages) {
+    const content = contentOf(msg);
+    if (!content) continue;
+    for (const block of content) {
+      if (isImageBlock(block)) totalImages += 1;
+    }
+  }
+  if (totalImages <= limit) return { messages: messages as T[], pruned: 0 };
+
+  let kept = 0;
+  let pruned = 0;
+  const out = Array.from<T>({ length: messages.length });
+
+  for (let i = lastIndex; i >= 0; i -= 1) {
+    const msg = messages[i]!;
+    const content = contentOf(msg);
+    if (!content) {
+      out[i] = msg;
+      continue;
+    }
+    if (i === lastIndex) {
+      for (const block of content) {
+        if (isImageBlock(block)) kept += 1;
+      }
+      out[i] = msg;
+      continue;
+    }
+
+    let msgChanged = false;
+    const nextContent = Array.from<unknown>({ length: content.length });
+    for (let j = content.length - 1; j >= 0; j -= 1) {
+      const block = content[j];
+      if (!isImageBlock(block)) {
+        nextContent[j] = block;
+        continue;
+      }
+      if (kept < limit) {
+        kept += 1;
+        nextContent[j] = block;
+      } else {
+        msgChanged = true;
+        pruned += 1;
+        nextContent[j] = { type: "text", text: PRUNED_IMAGE_NOTE };
+      }
+    }
+    out[i] = msgChanged ? ({ ...msg, content: nextContent } as T) : msg;
+  }
+
+  return pruned > 0 ? { messages: out, pruned } : { messages: messages as T[], pruned: 0 };
 }
 
 /**
@@ -173,6 +255,14 @@ export default function (pi: ExtensionAPI): void {
   pi.on("session_start", clearReads);
   pi.on("session_compact", clearReads);
   pi.on("session_tree", clearReads);
+
+  pi.on("context", (event) => {
+    const result = pruneStaleImages(event.messages, MAX_LIVE_IMAGES);
+    if (result.pruned === 0) return;
+    // Allow re-reading an image if it was pruned out of model context.
+    imageReads.clear();
+    return { messages: result.messages };
+  });
 
   pi.on("tool_call", (event, ctx) => {
     if (process.env.PI_BEHAVIOR_MODE === "pi") return;

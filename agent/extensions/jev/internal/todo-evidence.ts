@@ -57,12 +57,16 @@ export function collectTodoEvidenceFindings(
   threshold: number,
 ): TodoEvidenceFinding[] {
   const findings: TodoEvidenceFinding[] = [];
+  // For "good" polarity, mirror the confidence bar (e.g. threshold 0.8 =>
+  // flag only when evidence probability is <= 0.2, i.e. >= 80% sure evidence
+  // is missing) instead of firing on moderately positive scores like 0.5-0.75.
+  const goodCeiling = Math.min(threshold, 1 - threshold);
   for (const [id, definition] of Object.entries(TODO_EVIDENCE_QUESTIONS)) {
     const answer = answers[id];
     if (!answer || answer.type !== "noul") continue;
     const fires = definition.polarity === "bad"
       ? answer.noul >= threshold
-      : answer.noul < threshold;
+      : answer.noul <= goodCeiling;
     if (fires) findings.push({ id, label: definition.label, probability: answer.noul });
   }
   return findings;
@@ -118,7 +122,11 @@ export function snapshotTodos(input: unknown, details: unknown): TodoSnapshotIte
   return items;
 }
 
-/** Newly flipped to completed vs last-seen statuses. Missing prev counts as new. */
+/**
+ * Items that transitioned from a known non-completed status to `completed` vs
+ * last-seen statuses. Ignores items already completed on the initial snapshot
+ * (e.g. after session resume) or brand-new entries inserted already completed.
+ */
 export function diffTodoTransitions(
   prev: ReadonlyMap<string, string>,
   current: TodoSnapshotItem[],
@@ -127,7 +135,8 @@ export function diffTodoTransitions(
   for (const item of current) {
     if (item.status !== "completed") continue;
     if (!item.note.trim()) continue;
-    if (prev.get(item.key) === "completed") continue;
+    const prior = prev.get(item.key);
+    if (!prior || prior === "completed") continue;
     flipped.push({ title: item.title, note: item.note });
     if (flipped.length >= MAX_TODO_ITEMS) break;
   }

@@ -10,6 +10,8 @@ import { buildSkillBreadthQuestion, buildSkillRelevanceQuestions, formatSkillAdv
 import { collectFindings } from "../jev/internal/code-judge.ts";
 import { extractWorkflowIndex } from "../jev/internal/workflow-index.ts";
 import { buildHydraQuestions, extractRecentAssistantContext, formatHydraAdvisory, HYDRA_DEPTH_ID, HYDRA_DOMAIN_ID, isHydraActive, MIN_HYDRA_PROMPT_CHARS, parseHydraSignal } from "../jev/internal/hydra-signal.ts";
+import { collectGuardFindings } from "../jev/internal/routing-advisory.ts";
+import { collectTodoEvidenceFindings, diffTodoTransitions } from "../jev/internal/todo-evidence.ts";
 import { registerSuggestionReceipt } from "../jev/internal/suggestion-receipt.ts";
 
 const WORK_AGENTS = `stuff before
@@ -597,5 +599,63 @@ describe("hydra turn signal", () => {
       if (savedChrome === undefined) delete process.env.PI_UI_CHROME;
       else process.env.PI_UI_CHROME = savedChrome;
     }
+  });
+});
+
+describe("Jev todo-evidence & routing-advisory tightening", () => {
+  it("diffTodoTransitions only fires on actual transitions from non-completed to completed", () => {
+    const initial = diffTodoTransitions(new Map(), [
+      { key: "1", title: "Already done", note: "verified", status: "completed" },
+      { key: "2", title: "Working", note: "started", status: "in_progress" },
+    ]);
+    assert.deepEqual(initial, [], "initial snapshot does not fire on pre-completed items");
+
+    const prev = new Map([["1", "completed"], ["2", "in_progress"], ["3", "pending"]]);
+    const next = diffTodoTransitions(prev, [
+      { key: "1", title: "Already done", note: "verified", status: "completed" },
+      { key: "2", title: "Working", note: "tests passed", status: "completed" },
+      { key: "3", title: "Still pending", note: "waiting", status: "pending" },
+      { key: "4", title: "Inserted completed", note: "done", status: "completed" },
+    ]);
+    assert.deepEqual(next, [{ title: "Working", note: "tests passed" }]);
+  });
+
+  it("collectTodoEvidenceFindings uses mirrored confidence bar for good polarity", () => {
+    const moderate = collectTodoEvidenceFindings(
+      {
+        has_observable_evidence: { type: "noul", noul: 0.39 },
+        premature_completion: { type: "noul", noul: 0.1 },
+      },
+      0.8,
+    );
+    assert.deepEqual(moderate, [], "moderate 0.39 score should not trigger missing-evidence alarm at 0.8 threshold");
+
+    const clearlyMissing = collectTodoEvidenceFindings(
+      {
+        has_observable_evidence: { type: "noul", noul: 0.15 },
+        premature_completion: { type: "noul", noul: 0.85 },
+      },
+      0.8,
+    );
+    assert.deepEqual(clearlyMissing.map((f) => f.id), ["has_observable_evidence", "premature_completion"]);
+  });
+
+  it("collectGuardFindings applies stricter floor to scope_is_underspecified while keeping safety guards at threshold", () => {
+    const borderlineScope = collectGuardFindings(
+      {
+        crosses_trust_boundary: { type: "noul", noul: 0.82 },
+        scope_is_underspecified: { type: "noul", noul: 0.89 },
+      },
+      0.8,
+    );
+    assert.deepEqual(borderlineScope.map((f) => f.id), ["crosses_trust_boundary"]);
+
+    const highScope = collectGuardFindings(
+      {
+        scope_is_underspecified: { type: "noul", noul: 0.94 },
+      },
+      0.8,
+    );
+    assert.deepEqual(highScope.map((f) => f.id), ["scope_is_underspecified"]);
   });
 });

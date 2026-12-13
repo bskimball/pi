@@ -19,6 +19,8 @@ export interface GuardDefinition {
   /** Statement Jev evaluates the truth of. */
   instructions: string;
   criteria?: { true?: string; false?: string };
+  /** Optional stricter per-guard probability floor (never lower than caller threshold). */
+  minThreshold?: number;
 }
 
 export interface GuardFinding {
@@ -61,11 +63,12 @@ export const ROUTING_GUARDS: Record<string, GuardDefinition> = {
   },
   scope_is_underspecified: {
     label: "underspecified scope",
+    minThreshold: 0.92,
     instructions:
-      "This request is too large or too ambiguous to execute directly, and a plan or one scoping question should come before writing code.",
+      "This request asks for destructive or substantial implementation changes whose goal, target, or acceptance criteria are genuinely ambiguous, so a scoping question MUST come before acting. Do NOT mark true for read-only reviews, audits, analyses, explanations, or short follow-up approvals/selections continuing prior context.",
     criteria: {
-      true: "Needs a plan or a scoping question first.",
-      false: "Specific enough to act on directly.",
+      true: "Implementation request with genuinely ambiguous goal or requirements that cannot be resolved by inspecting the codebase.",
+      false: "Read-only review/audit/analysis, follow-up approval/continuation, or specific enough to inspect and act on directly.",
     },
   },
 };
@@ -95,7 +98,10 @@ export function collectGuardFindings(
   for (const [id, guard] of Object.entries(ROUTING_GUARDS)) {
     const answer = answers[id];
     if (!answer || answer.type !== "noul") continue;
-    if (answer.noul >= threshold) {
+    const effectiveThreshold = guard.minThreshold !== undefined
+      ? Math.max(threshold, guard.minThreshold)
+      : threshold;
+    if (answer.noul >= effectiveThreshold) {
       findings.push({ id, label: guard.label, probability: answer.noul });
     }
   }

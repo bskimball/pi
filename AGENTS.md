@@ -110,10 +110,10 @@ Logs: `agent/logs/pi-crash.log` (fatal JS), `agent/logs/pi-render.log` (render f
 ```
 npm run typecheck                                        # tsc --noEmit, whole config
 npm run lint                                             # oxlint, .oxlintrc.json defaults
-node --experimental-transform-types --test agent/extensions/test/*.test.ts
-node --experimental-transform-types --test agent/extensions/lsp/test/*.test.ts
-node --experimental-transform-types --test packages/ui-kit/test/*.test.ts
-node --experimental-transform-types --test agent/extensions/task/*.test.ts agent/extensions/task/presentation/*.test.ts agent/extensions/task/runtime/test/*.test.ts
+node --test agent/extensions/test/*.test.ts
+node --test agent/extensions/lsp/test/*.test.ts
+node --test packages/ui-kit/test/*.test.ts
+node --test agent/extensions/task/*.test.ts agent/extensions/task/presentation/*.test.ts agent/extensions/task/runtime/test/*.test.ts
 ```
 
 Run `extension-discovery.test.ts` after any change to extension layout, entry points, or imports.

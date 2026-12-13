@@ -389,17 +389,27 @@ export class AntigravitySession {
   private closing?: Promise<void>;
   contextSize?: number;
   private lastContextUsed?: number;
+  private readonly cwd: string;
+  private readonly tools: BridgeTool[];
+  private readonly instructions: string;
+  private readonly resumeId?: string;
+  private readonly role?: WorkerRole;
 
   get isClosing() { return this.closing !== undefined; }
 
   constructor(
-    private readonly cwd: string,
-    private readonly tools: BridgeTool[],
-    private readonly instructions = "",
-    private readonly resumeId?: string,
+    cwd: string,
+    tools: BridgeTool[],
+    instructions = "",
+    resumeId?: string,
     mcpInstructions?: string,
-    private readonly role?: WorkerRole,
+    role?: WorkerRole,
   ) {
+    this.cwd = cwd;
+    this.tools = tools;
+    this.instructions = instructions;
+    this.resumeId = resumeId;
+    this.role = role;
     this.toolNames = new Set(tools.map(tool => tool.name));
     this.bridge = new McpBridge({
       authorize: (key, bearer) => !this.lifetime.signal.aborted && key === this.tenant && bearer !== undefined &&

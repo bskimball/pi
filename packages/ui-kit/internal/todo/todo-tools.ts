@@ -327,15 +327,25 @@ export function reconstructTodoState(
  * only routes pointer input into the same row callback.
  */
 class DockPanel implements Component {
+  private readonly build: (width: number) => string[];
+  private readonly hooks: {
+    fallback: string;
+    onAgentRow: (rowIndex: number) => void;
+    rowCount: () => number;
+    agentLayout?: () => { items: readonly DockAgentItem[]; selectedIndex?: number };
+  };
   constructor(
-    private readonly build: (width: number) => string[],
-    private readonly hooks: {
+    build: (width: number) => string[],
+    hooks: {
       fallback: string;
       onAgentRow: (rowIndex: number) => void;
       rowCount: () => number;
       agentLayout?: () => { items: readonly DockAgentItem[]; selectedIndex?: number };
     },
-  ) {}
+  ) {
+    this.build = build;
+    this.hooks = hooks;
+  }
   render(width: number): string[] {
     return renderLinesSafely(this.build, width, this.hooks.fallback);
   }

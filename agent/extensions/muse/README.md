@@ -6,7 +6,7 @@ Config-owned Pi provider `muse-code` that runs prompts through the local Muse CL
 
 - Muse CLI already installed; context controls are live-verified on 1.4.20. The extension does not install anything or check the version. Unsupported CLI settings fail the request rather than silently restoring expensive native context.
 - A native browser/subscription login completed in the Muse CLI. Pi never reads Muse auth files.
-- Muse's model catalog at `$XDG_DATA_HOME/muse/model-catalog/*.json` (default `~/.local/share/muse/model-catalog`). Run Muse Code once to refresh it. Startup fails if the catalog has no default chat model.
+- Muse's model catalog at `$XDG_DATA_HOME/muse/model-catalog/*.json` (default `~/.local/share/muse/model-catalog`). Startup registers that catalog immediately, then runs `muse exec --list-models` and registers again when the refresh succeeds. A newly released chat model is picked up in-process after this extension loads. Startup still fails if the on-disk catalog has no default chat model.
 - Binary lookup: `PI_MUSE_BINARY` if set; otherwise `muse` on non-Windows; on Windows, `%LOCALAPPDATA%\Programs\muse\muse-bin-<version>.exe` using `.muse-version`. On Windows, an override naming a missing versioned executable in that default install directory (left by an older extension, then removed by a Muse update) resolves to the current `.muse-version`. Any other explicit override keeps priority.
 
 ## Authentication

@@ -3,7 +3,7 @@ import {
   type Api, type AssistantMessage, type Context, type Model, type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { museCatalog } from "./catalog.ts";
+import { museCatalog, refreshMuseCatalog } from "./catalog.ts";
 import { MuseJsonSyntaxError, parseRequest, parseResponse, prepareRequest } from "./protocol.ts";
 import { runMuse } from "./transport.ts";
 
@@ -78,10 +78,7 @@ export function streamMuse(model: Model<Api>, context: Context, options?: Simple
   return stream;
 }
 
-export default function muse(pi: ExtensionAPI): void {
-  let shutdown = new AbortController();
-  pi.on("session_start", () => { if (shutdown.signal.aborted) shutdown = new AbortController(); });
-  pi.on("session_shutdown", () => shutdown.abort());
+function registerMuse(pi: ExtensionAPI, signal: AbortSignal): void {
   const catalog = museCatalog();
   const defaultModel = catalog.models.find(model => model.id === catalog.defaultId)!;
   const models = [{ ...defaultModel, id: "muse-spark", name: "Muse (catalog default)" }, ...catalog.models];
@@ -91,6 +88,20 @@ export default function muse(pi: ExtensionAPI): void {
       ...model, reasoning: true, thinkingLevelMap: { off: "off", xhigh: "xhigh", max: "max" },
       input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     })),
-    streamSimple: (model, context, options) => streamMuse(model, context, options, shutdown.signal),
+    streamSimple: (model, context, options) => streamMuse(model, context, options, signal),
   });
+}
+
+export default function muse(pi: ExtensionAPI): void {
+  let shutdown = new AbortController();
+  pi.on("session_start", () => { if (shutdown.signal.aborted) shutdown = new AbortController(); });
+  pi.on("session_shutdown", () => shutdown.abort());
+  // Register the on-disk catalog immediately, then replace it when the CLI refresh lands.
+  // registerProvider after load applies without /reload.
+  registerMuse(pi, shutdown.signal);
+  const refresh = () => refreshMuseCatalog()
+    .then(() => { registerMuse(pi, shutdown.signal); })
+    .catch(() => undefined);
+  void refresh();
+  pi.on("session_start", () => { void refresh(); });
 }
