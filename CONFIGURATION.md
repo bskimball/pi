@@ -340,7 +340,7 @@ Published `pi-antigravity@0.12.0` still declares the dependency; drop the
 wrapper once that package stops doing so.
 
 This repo's tracked `agent/settings.json` sets: `defaultModel`
-(`gemini-4-neon`), `defaultProvider` (`google-ai-ultra`),
+(`gemini-4-neon`), `defaultProvider` (`agy-acp`),
 `defaultThinkingLevel`, `lastChangelogVersion`, `packages`
 (`npm:@ff-labs/pi-fff` for FFF fuzzy finding, `npm:pi-intercom` for the
 `intercom` tool), `steeringMode`,
@@ -350,13 +350,13 @@ registration; see the mcp.json section above.
 `enabledModels` is intentionally omitted so `/model` and Ctrl+P see every configured
 provider without a scope allowlist. Compaction is not overridden in this file; Pi-native defaults apply (`reserveTokens` 16384 for summary headroom, `keepRecentTokens` 20000 for the retained recent tail).
 
-Use `/login google-ai-ultra` for the native Google subscription. The lead
-uses `google-ai-ultra` by default. Named specialists' static primaries and
-fallbacks come from their agent Markdown; Gemini entries there use `google-ai-ultra`.
-Persistent sidekicks use their selected mode pairing.
-`extensions` excludes `extensions/antigravity-native/index.ts` without deleting
-it or the old sessions. The native provider does not use Antigravity credentials
-or quota. Under [Google's plan and data terms](https://ai.dev/connect), Google
+Sign in with `agy` for the default lead and the Gemini primaries and fallbacks
+in agent Markdown. Pi discovers `extensions/antigravity-native/index.ts`
+automatically. See [Antigravity in Pi](agent/extensions/antigravity-native/README.md)
+for tool permissions and setup. Persistent sidekicks use their selected mode pairing.
+
+The optional native provider (`/login google-ai-ultra`) does not use Antigravity
+credentials or quota. Under [Google's plan and data terms](https://ai.dev/connect), Google
 may log and review prompts, code context, tool calls, and responses. Do not
 send confidential or regulated enterprise code through personal Ultra. For
 such Work tasks, use an approved provider for both lead and delegated workers;

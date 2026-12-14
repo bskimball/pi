@@ -3,7 +3,7 @@ name: researcher
 description: Work general researcher (Oscar, intellectual deep-space octopus). Vendor and product documentation, cloud/SaaS admin surfaces (Microsoft 365, Teams, Places, Intune, Azure/Entra, Graph), network and MSP hardware and platforms (UniFi, Autotask, NinjaOne, WatchGuard), cmdlets, API schemas, and portal settings — source-traced, most-accurate answers with concise operational recommendations.
 model: xai/grok-4.7
 fallbackModels:
-  - google-ai-ultra/gemini-4-hydrogen
+  - agy-acp/gemini-4-hydrogen
   - openai/gpt-6.1-terra
   - claude-bridge/claude-sonnet-5
   - 'cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-pro-0813'

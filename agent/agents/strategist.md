@@ -1,7 +1,7 @@
 ---
 name: strategist
 description: Work business-productivity strategist (Eddie, elephant from another dimension). Recommendation-first planning, prioritization, second opinions, course corrections. Advisory only; does not implement.
-model: google-ai-ultra/gemini-4-neon
+model: agy-acp/gemini-4-neon
 fallbackModels:
   - openai/gpt-6.3-astra
   - 'cloudflare-workers-ai/@cf/zai-org/glm-5.3'

@@ -1,7 +1,7 @@
 ---
 name: sidekick
 description: Warm reusable Fusion/Utopia execution partner for implementation, investigation, writing, and validation; routed by Hydra, the Fusion model picker, or static defaults.
-model: google-ai-ultra/gemini-4-hydrogen
+model: agy-acp/gemini-4-hydrogen
 fallbackModels:
   - claude-bridge/claude-sonnet-5-5
   - openai/gpt-6.2-sol

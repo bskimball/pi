@@ -3,7 +3,7 @@ name: machinist
 description: Implementation specialist for independent separable non-visual slices across backend logic, data, CLI, build/config, refactors, migrations, bug fixes, and tests, plus execution of exact Oracle-authored diagnostic experiment plans. Long or multi-file work alone is not a reason to delegate in regular mode. Not for UI or prose deliverables.
 model: openai/gpt-6.2-sol
 fallbackModels:
-  - google-ai-ultra/gemini-4-neon
+  - agy-acp/gemini-4-neon
   - xai/grok-4.7
   - 'cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731'
 thinking: medium

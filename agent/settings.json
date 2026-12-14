@@ -1,6 +1,6 @@
 {
   "defaultModel": "gemini-4-neon",
-  "defaultProvider": "google-ai-ultra",
+  "defaultProvider": "agy-acp",
   "defaultThinkingLevel": "medium",
   "lastChangelogVersion": "1.10.0",
   "packages": [
@@ -9,9 +9,7 @@
     "npm:pi-claude-bridge",
     "npm:@amaster.ai/pi-computer-use"
   ],
-  "extensions": [
-    "-extensions/antigravity-native/index.ts"
-  ],
+  "extensions": [],
   "skills": [],
   "pi-computer-use": {
     "mode": "bundled",

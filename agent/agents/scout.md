@@ -4,7 +4,7 @@ description: Fast, cheap local codebase reconnaissance for broad scans, architec
 model: claude-bridge/claude-haiku-5-5
 fallbackModels:
   - openai/gpt-6.1-terra
-  - google-ai-ultra/gemini-4-hydrogen
+  - agy-acp/gemini-4-hydrogen
   - xai/grok-composer-2.5-fast
   - 'cloudflare-workers-ai/@cf/google/gemma-4-26b-a4b-it'
 thinking: medium

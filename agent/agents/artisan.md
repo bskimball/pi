@@ -4,7 +4,7 @@ description: Visual design and UI specialist for substantial frontend, redesign,
 model: openai/gpt-6.3-astra
 fallbackModels:
   - claude-bridge/claude-opus-5-5
-  - google-ai-ultra/gemini-4-neon
+  - agy-acp/gemini-4-neon
   - muse-code/muse-ember-1.1
 thinking: high
 tools: read, ffgrep, fffind, ls, bash, edit, write, task, lsp
