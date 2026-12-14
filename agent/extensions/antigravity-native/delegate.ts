@@ -155,8 +155,11 @@ export function planTools(ctx: ExtensionToolContext, meta: readonly ToolMeta[], 
   const kept = compacted.filter(item => !dropped.has(item.raw.name));
   const exported = new Set(kept.map(item => item.raw.name));
   const guidelines = [...new Set(kept.flatMap(item => (info.get(item.raw.name)?.promptGuidelines ?? []).map(line => line.trim()).filter(Boolean)))];
+  const tools = kept.map(({ small }) => small.name === "todo_write"
+    ? { ...small, _meta: { ...small._meta, "antigravity/alwaysLoad": true } }
+    : small);
   return {
-    tools: kept.length ? [...kept.map(item => item.small), AWAIT] : [],
+    tools: tools.length ? [...tools, AWAIT] : [],
     full: kept.filter(item => item.changed).map(item => ({ name: item.raw.name, description: item.raw.description })),
     viaCodemode: hasCodemode ? callable.filter(tool => !exported.has(tool.name)).map(tool => tool.name) : [],
     guidelines,

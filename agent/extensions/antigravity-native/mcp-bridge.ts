@@ -5,7 +5,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export interface BridgeTool { name: string; description: string; inputSchema: Record<string, unknown> }
+export interface BridgeTool { name: string; description: string; inputSchema: Record<string, unknown>; _meta?: Record<string, unknown> }
 export type BridgeContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export interface BridgeToolResult { content: BridgeContent[]; isError?: boolean }
 export interface BridgeCallRequest {
