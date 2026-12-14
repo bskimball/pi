@@ -9,7 +9,7 @@ import { Container, Markdown } from "@earendil-works/pi-tui";
 import { TurnActivity, type AcpActivity } from "./activity.ts";
 import { activityView } from "./activity-view.ts";
 import { AntigravitySession, AWAIT_TOOL, planTools, safeDisplay, TurnError, type NestedCallRecord, type ToolPlan, type TurnMetrics, type TurnUsage } from "./delegate.ts";
-import { completedDispatch, pendingNotices, resumeLink } from "./resume.ts";
+import { completedDispatch, historyHandoff, pendingNotices, resumeLink } from "./resume.ts";
 
 type ProviderChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
 const PROVIDER = "agy-acp";
@@ -99,7 +99,7 @@ function bridgeGuide(plan: ToolPlan, options: { modeId: string; skills: SkillRef
   if (worker) {
     lines.push(`You are the Pi "${process.env.PI_SUBAGENT_AGENT}" worker, run as an Antigravity subagent. The user message is the parent agent's work order; your final visible reply is your report to it. The role brief above governs your scope.`);
   } else {
-    lines.push("You are the lead agent of a Pi session. Pi does not send its own transcript or system prompt; this Antigravity conversation is the session, and the Pi mode guidance above applies.");
+    lines.push("You are the lead agent of a Pi session. Pi does not send its system prompt; this Antigravity conversation is the session, and the Pi mode guidance above applies. When the user switched to you from another model, the next prompt opens with a <pi_conversation_history> block recording the turns you did not see.");
   }
   lines.push("Antigravity owns each turn. Never route model inference through Pi or bypass a denied action with another tool.");
   if (plan.tools.length) {
@@ -496,7 +496,7 @@ export default function install(pi: ExtensionAPI) {
           : "";
         const send = async () => {
           checkScope();
-          let continues = true;
+          let continues = true, opened = false;
           // Changes to instructions or tools reopen the linked native conversation with the new configuration.
           if (conversation?.scope !== scope || conversation.closing || conversation.session.isClosing || conversation.config !== config || !conversation.lastTicket || !completedDispatch(ctx.sessionManager, conversation.lastTicket)) {
             await closeConversation();
@@ -505,9 +505,15 @@ export default function install(pi: ExtensionAPI) {
             try { conversation = { scope, config, session: new AntigravitySession(ctx.cwd, plan.tools, instructions, link?.previous, serverInstructions, { worker, active }), link }; }
             catch (error) { link?.close(); throw error; }
             continues = !!link?.previous;
-            if (!authRetries && !worker && !link?.previous && ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "toolUse")) {
-              ctx.ui.notify("Starting a new Antigravity conversation: no compatible native session is linked to this Pi branch. Earlier Pi history is not sent.", "info");
-            }
+            opened = true;
+          }
+          // Turns another provider answered are handed over once, inside this prompt. A fresh native
+          // conversation also receives the earlier Antigravity turns it lost.
+          const history = worker ? undefined : historyHandoff(ctx.sessionManager.buildContextEntries(), continues);
+          if (!authRetries && !worker && history) {
+            ctx.ui.notify(continues ? "Sending Antigravity the turns it has not seen from the previous model." : "Starting a new Antigravity conversation with a condensed copy of this Pi branch's history.", "info");
+          } else if (!authRetries && !worker && opened && !continues && ctx.sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason !== "toolUse")) {
+            ctx.ui.notify("Starting a new Antigravity conversation: no compatible native session is linked to this Pi branch. Earlier Antigravity turns are not sent.", "info");
           }
           onUpdate?.(result("Waiting for Antigravity…"));
           checkScope();
@@ -515,7 +521,7 @@ export default function install(pi: ExtensionAPI) {
           // A stopped request that reached a conversation still open (or resumed) is already part of it.
           const { interrupted: stopped } = current;
           const request = !stopped ? current.prompt : continues && stopped.delivered ? continuedPrompt(current.prompt) : redirectedPrompt(stopped, current.prompt);
-          const text = `${preface}${request.text}`;
+          const text = `${history ?? ""}${preface}${request.text}`;
           const prompt: (TextContent | ImageContent)[] = [...(text ? [{ type: "text" as const, text }] : []), ...(request.images ?? [])];
           current.session = live.session;
           return live.session.prompt(model.id, current.effort, prompt, ctx, runSignal,

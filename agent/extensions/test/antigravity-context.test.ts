@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { ImageContent, Model } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { completedDispatch, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
+import { completedDispatch, historyHandoff, pendingNotices, resumeLink } from "../antigravity-native/resume.ts";
 import { AntigravitySession, compactNestedArgs, compactNestedDetails, compactTool, deniedKind, planTools, TurnError } from "../antigravity-native/delegate.ts";
 import installAntigravity from "../antigravity-native/index.ts";
 import { TurnActivity } from "../antigravity-native/activity.ts";
@@ -114,6 +114,47 @@ test("worker notices reach the next Antigravity turn once, and survive a failed 
   assert.deepEqual(pendingNotices(manager.getBranch()), [], "a completed turn consumed them");
   notice("task_2 needs supervision", "async-task-recovery");
   assert.deepEqual(pendingNotices(manager.getBranch()), ["task_2 needs supervision"]);
+});
+
+test("turns Antigravity has not seen are handed over once when switching from another provider", () => {
+  const manager = SessionManager.inMemory();
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const user = (text: string) => manager.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+  const answer = (provider: string, text: string) => manager.appendMessage({ role: "assistant", provider, model: "gpt", api: "a", content: [{ type: "text", text }], usage, stopReason: "stop", timestamp: Date.now() });
+  const dispatch = () => {
+    manager.appendMessage({ role: "assistant", provider: "agy-acp", model: "m", api: "a", content: [{ type: "toolCall", id: "t", name: "antigravity_acp_turn", arguments: { ticket: "t" } }], usage, stopReason: "toolUse", timestamp: Date.now() });
+  };
+  user("what is in config.ts?");
+  manager.appendMessage({ role: "assistant", provider: "openai", model: "gpt", api: "a", content: [{ type: "toolCall", id: "r", name: "read", arguments: { path: "config.ts" } }], usage, stopReason: "toolUse", timestamp: Date.now() });
+  manager.appendMessage({ role: "toolResult", toolCallId: "r", toolName: "read", content: [{ type: "text", text: "export const port = 8080;" }], isError: false, timestamp: Date.now() });
+  answer("openai", "It sets port 8080.");
+  user("now change it to 9090");
+  dispatch();
+  const fresh = historyHandoff(manager.buildContextEntries(), false)!;
+  assert.match(fresh, /User: what is in config\.ts\?/);
+  assert.match(fresh, /→ read\(\{"path":"config\.ts"\}\)/);
+  assert.match(fresh, /← read: export const port = 8080;/);
+  assert.match(fresh, /Assistant \(openai\/gpt\):\nIt sets port 8080\./);
+  assert.doesNotMatch(fresh, /9090|antigravity_acp_turn/, "the request being dispatched and the transport are not history");
+  assert.equal(historyHandoff(manager.buildContextEntries(), true), fresh, "with no completed ACP turn, a resumed conversation gets the same handoff");
+
+  manager.appendMessage({ role: "toolResult", toolCallId: "t", toolName: "antigravity_acp_turn", content: [], isError: false, timestamp: Date.now() });
+  answer("agy-acp", "Changed to 9090.");
+  user("thanks");
+  dispatch();
+  assert.equal(historyHandoff(manager.buildContextEntries(), true), undefined, "ordinary native turns carry no handoff");
+  assert.match(historyHandoff(manager.buildContextEntries(), false)!, /Changed to 9090\./, "a lost native conversation is handed over in full");
+
+  manager.appendMessage({ role: "toolResult", toolCallId: "t", toolName: "antigravity_acp_turn", content: [], isError: false, timestamp: Date.now() });
+  answer("agy-acp", "You're welcome.");
+  user("switching to openai: add tests");
+  answer("openai", "Added config.test.ts.");
+  user("back on agy: run them");
+  dispatch();
+  const resumed = historyHandoff(manager.buildContextEntries(), true)!;
+  assert.match(resumed, /switching to openai: add tests[\s\S]*Added config\.test\.ts\./);
+  assert.doesNotMatch(resumed, /You're welcome|port 8080|run them/, "only turns after the last native answer are sent");
+  assert.match(historyHandoff(manager.buildContextEntries(), true, 40)!, /\[Older history omitted\][\s\S]*Added config\.test\.ts/, "the budget keeps the newest turns");
 });
 
 test("worker role limits map onto Antigravity action kinds", () => {
@@ -311,7 +352,7 @@ test("mid-turn follow-ups use Pi's delivered payload after a checkpoint and afte
       cwd: process.cwd(),
       model: { provider: "agy-acp", id: "gemini-4-neon", api: "antigravity-agent-session", reasoning: true },
       tools: [],
-      sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => undefined, getBranch: () => [] },
+      sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => undefined, getBranch: () => [], buildContextEntries: () => [] },
       ui: { notify() {} },
     } as any;
 
@@ -715,7 +756,7 @@ test("settled workers, bg processes, /browser, /deploy, and TurnError partial re
       mode: "rpc", hasUI: true, cwd: process.cwd(),
       model: { provider: "agy-acp", id: "gemini-4-neon", api: "antigravity-agent-session", reasoning: true },
       tools: [],
-      sessionManager: { getSessionId: () => "sess-wake", getSessionFile: () => undefined, getBranch: () => [] },
+      sessionManager: { getSessionId: () => "sess-wake", getSessionFile: () => undefined, getBranch: () => [], buildContextEntries: () => [] },
       ui: { notify() {} },
     } as any;
     installAntigravity(api);

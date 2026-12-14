@@ -29,7 +29,8 @@ Changing models cancels recovery. If the client retains queued follow-ups after 
 
 ## What Antigravity receives
 
-- **Prompt:** the current user message (or a worker's work order) and its images. A steer normally joins the running turn (see **While busy**). When Pi has to stop the turn instead, the next prompt says the previous turn was stopped; if the native conversation did not survive, it also repeats the stopped request. Pi does not send its transcript or assembled `SYSTEM.md`.
+- **Prompt:** the current user message (or a worker's work order) and its images. A steer normally joins the running turn (see **While busy**). When Pi has to stop the turn instead, the next prompt says the previous turn was stopped; if the native conversation did not survive, it also repeats the stopped request. Pi does not send its assembled `SYSTEM.md`.
+- **History handoff:** after you switch to `agy-acp` from another provider, the next prompt opens with a `<pi_conversation_history>` block: a condensed record (user messages, assistant text, Pi tool calls and clipped results, compaction summaries) of the turns Antigravity has not seen, oldest first, capped at about 60 KB with the newest turns kept. A resumed native conversation receives only the turns since its last completed dispatch; a fresh one receives the whole compaction-aware branch, including earlier Antigravity answers it lost. Threads that only ever used `agy-acp` send no handoff.
 - **Instructions:** sent through Antigravity's advertised additive prompt extension. For the lead: the active Pi mode card (including `/mode work` tool guidance), private user context (`USER_PROFILE.local.md`), and continual-memory overview (outside `/mode pi`). For a worker: its role brief, handoff rules, and inherited project memory brief. Both are followed by a short Pi bridge guide covering tool naming, continuing long Pi calls, worker wakeups, role limits, Pi skills Antigravity does not already discover, and exported tools' Pi usage rules.
 - **Worker and background notices:** when background workers or background processes settle while idle, Pi wakes Antigravity automatically with a notice turn (matching other Pi models). Notices that arrive while busy are forwarded in a `<pi_notices>` block on the next lead turn.
 - **Workspace context:** Antigravity loads its own rules, skills, and `AGENTS.md` from the working directory.
@@ -67,6 +68,6 @@ This extension stays on the permitted side:
 
 - `agy` owns login, model execution, conversation state, and the tool loop.
 - Pi neither reads nor forwards Antigravity credentials, and it removes Gemini/Google API keys from the child environment.
-- Each Pi turn or worker work order is one ACP prompt. Pi never replays its transcript or drives Antigravity's model step by step.
+- Each Pi turn or worker work order is one ACP prompt. Pi never drives Antigravity's model step by step; switching from another provider adds a one-time condensed history handoff to that prompt as plain user context.
 
 This describes the integration, not a guarantee about account enforcement or how individual tools are used. The protocol and bridge code in `jsonrpc.ts` and `mcp-bridge.ts` are adapted from `pi-agy-acp` 0.2.3 (MIT).
